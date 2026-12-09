@@ -553,9 +553,37 @@ const successCall = await bash("sleep 2.5; echo slow-enough-to-report");
 const failedWideCall = await bash(`${wide("FAIL")}; exit 3`);
 const okWideCall = await bash(wide("OK"));
 const coloredCall = await bash("sleep 2.5; printf '\\033[31mred\\033[0m done\\n'");
-for (const id of [failedCall.id, successCall.id, failedWideCall.id, okWideCall.id, coloredCall.id]) {
+const lineLimited = [];
+for (const [total, limit, exit] of [[24, 20, 0], [110, 100, 3]]) {
+	const call = await bash(`sleep 2.5; printf 'L%03d\\n' {1..${total}}; exit ${exit}`);
+	lineLimited.push({ id: call.id, total, limit });
+}
+const repeatedCall = await bash("sleep 2.5; printf '🙂%.0s' {1..1024}");
+for (const id of [failedCall.id, successCall.id, failedWideCall.id, okWideCall.id, coloredCall.id,
+	...lineLimited.map((c) => c.id), repeatedCall.id]) {
 	await until(() => cardsFor(id).length === 1, 10_000);
 }
+for (const { id, total, limit } of lineLimited) {
+	const expectedTail = `L${String(total).padStart(3, "0")}`;
+	const report = cardsFor(id)[0];
+	const waited = await task({ action: "wait", taskId: id });
+	check(
+		`a ${total}-line log under the byte cap keeps both ends in the card and wait result`,
+		[report?.content ?? "", waited].every((text) => {
+			const rows = text.match(/^L\d+$/gm) ?? [];
+			return rows.length === limit && rows[0] === "L001" && rows.at(-1) === expectedTail &&
+				text.includes("\n…(middle omitted)\n");
+		}),
+		JSON.stringify({ id, report: report?.content }),
+	);
+}
+const repeatedExcerpt = cardsFor(repeatedCall.id)[0]?.details?.tail?.split("\n");
+check(
+	"identical head and tail windows still show an omission and clip an overlong UTF-8 line by bytes",
+	repeatedExcerpt?.length === 3 && repeatedExcerpt[1] === "…(middle omitted)" &&
+		repeatedExcerpt[0] === "🙂".repeat(128) && repeatedExcerpt[2] === "🙂".repeat(128),
+	JSON.stringify(repeatedExcerpt?.map((line) => [line.slice(0, 16), Buffer.byteLength(line)])),
+);
 const successReport = cardsFor(successCall.id)[0];
 const successLines = String(successReport?.content ?? "").split("\n");
 check(

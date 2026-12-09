@@ -146,7 +146,8 @@ function abortMessage(tail: string, logPath: string): string {
 // ── Output reading ─────────────────────────────────────────────────────────
 /** One end of a log, read as bytes. It distinguishes "nothing to show" from "could not read
  *  it", because an unreadable log must never be reported as an empty command. */
-type LogSlice = { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: string };
+type LogSlice = { readonly ok: true; readonly text: string; readonly whole: boolean }
+  | { readonly ok: false; readonly reason: string };
 
 function errnoOf(error: unknown): string {
   if (error instanceof Error && "code" in error && typeof error.code === "string") return error.code;
@@ -162,11 +163,11 @@ function readEnd(logPath: string, from: "start" | "end", maxChars: number): LogS
   }
   try {
     const { size } = fstatSync(fd);
-    if (size === 0) return { ok: true, text: "" };
+    if (size === 0) return { ok: true, text: "", whole: true };
     const toRead = Math.min(size, maxChars);
     const buf = Buffer.alloc(toRead);
-    readSync(fd, buf, 0, toRead, from === "end" ? Math.max(0, size - toRead) : 0);
-    return { ok: true, text: buf.toString("utf-8") };
+    const read = readSync(fd, buf, 0, toRead, from === "end" ? size - toRead : 0);
+    return { ok: true, text: buf.toString("utf-8", 0, read), whole: read === size };
   } catch (error) {
     return { ok: false, reason: errnoOf(error) };
   } finally {
@@ -204,47 +205,57 @@ function sanitize(text: string): string {
   return out;
 }
 
-/** Whole lines from one end of a chunk, stopping before the budget rather than cutting a
- *  line in half. One over-long line is still kept, then clamped, rather than dropped. */
-function completeLines(text: string, maxLines: number, maxChars: number, fromEnd: boolean): string {
-  const lines = text.split("\n").filter((line) => line.trim() !== "");
+const logLines = (text: string): string[] => sanitize(text).split("\n").filter((line) => line.trim() !== "");
+
+/** Whole lines from one end of a chunk. An overlong first/last line is clipped at a
+ *  UTF-8 boundary so it still contributes part of that end of the log. */
+function completeLines(lines: string[], maxLines: number, maxBytes: number, fromEnd: boolean): string {
   const ordered = fromEnd ? [...lines].reverse() : lines;
   const kept: string[] = [];
   let used = 0;
   for (const line of ordered) {
     const cost = Buffer.byteLength(line, "utf8") + (kept.length === 0 ? 0 : 1);
-    if (kept.length > 0 && (kept.length >= maxLines || used + cost > maxChars)) break;
+    if (used + cost > maxBytes) {
+      if (kept.length === 0) {
+        const bytes = Buffer.from(line, "utf8");
+        let boundary = fromEnd ? bytes.length - maxBytes : maxBytes;
+        while ((bytes[boundary] & 0xc0) === 0x80) boundary += fromEnd ? 1 : -1;
+        return (fromEnd ? bytes.subarray(boundary) : bytes.subarray(0, boundary)).toString("utf8");
+      }
+      break;
+    }
     kept.push(line);
     used += cost;
+    if (kept.length === maxLines) break;
   }
-  const joined = (fromEnd ? kept.reverse() : kept).join("\n");
-  return Buffer.byteLength(joined, "utf8") <= maxChars
-    ? joined
-    : fromEnd ? joined.slice(-maxChars) : joined.slice(0, maxChars);
+  return (fromEnd ? kept.reverse() : kept).join("\n");
 }
 
 /** Head and tail of a log — sanitized, whole lines, bounded — so the top of the output and
  *  the bottom of it both reach the model. Says so whenever it is not the whole story, and
  *  says why when there is nothing to show at all. */
-function excerptLines(logPath: string, maxLines: number, maxChars: number): string {
-  const headChars = Math.ceil(maxChars / 2);
-  const tailChars = maxChars - headChars;
-  const headLines = Math.ceil(maxLines / 2);
-  const tailLines = maxLines - headLines;
-  // Over-read both windows so whole-line trimming still has lines left to drop.
-  const head = readEnd(logPath, "start", headChars * 2);
-  const tail = readEnd(logPath, "end", tailChars * 2);
+function excerptLines(logPath: string, maxLines: number, maxBytes: number): string {
+  const head = readEnd(logPath, "start", maxBytes);
   if (!head.ok) return `…(excerpt unavailable: ${head.reason})`;
-  if (!tail.ok) return `…(excerpt unavailable: ${tail.reason})`;
-  if (head.text === "" && tail.text === "") return "";
-  const cleanHead = sanitize(head.text);
-  const cleanTail = sanitize(tail.text);
-  // Both windows saw the same bytes, so the log fits in one window: show it whole.
-  if (cleanHead === cleanTail) return completeLines(cleanHead, maxLines, maxChars, false);
-  const headText = completeLines(cleanHead, headLines, headChars, false);
-  const tailText = completeLines(cleanTail, tailLines, tailChars, true);
-  if (headText === "" || tailText === "") return headText || tailText;
-  return `${headText}\n…(middle omitted)\n${tailText}`;
+  const firstLines = logLines(head.text);
+  let lastLines = firstLines;
+  if (head.whole) {
+    const full = firstLines.join("\n");
+    if (firstLines.length <= maxLines && Buffer.byteLength(full, "utf8") <= maxBytes) return full;
+  } else {
+    // Compare sizes rather than text: repeated logs can have identical head and tail windows.
+    const tail = readEnd(logPath, "end", maxBytes);
+    if (!tail.ok) return `…(excerpt unavailable: ${tail.reason})`;
+    lastLines = logLines(tail.text);
+  }
+
+  const headBytes = Math.ceil(maxBytes / 2);
+  const headLines = Math.ceil(maxLines / 2);
+  return [
+    completeLines(firstLines, headLines, headBytes, false),
+    "…(middle omitted)",
+    completeLines(lastLines, maxLines - headLines, maxBytes - headBytes, true),
+  ].filter(Boolean).join("\n");
 }
 
 // ── Formatting ──────────────────────────────────────────────────────────────
