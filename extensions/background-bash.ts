@@ -1,7 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
 import { openSync, closeSync, fstatSync, readSync, unlinkSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -42,11 +40,6 @@ const FORCE_STOP_TIMEOUT_MS = 750;
 // knee of the coverage curve: 91% of real command output fits whole, against 60% at 1 KB.
 const FOREGROUND_EXCERPT_BYTES = 4_096;
 const FOREGROUND_EXCERPT_LINES = 80;
-// Python tooling is routed through uv, the way mitsuhiko/agent-stuff's uv extension does
-// it: a PATH shim for anything the model types, plus a spawn-time check for explicit paths
-// (`.venv/bin/python -m pip`) that a PATH shim cannot see. Unconditional, as upstream: no
-// setting, no env var.
-const SHIM_DIR = join(ROOT_DIR, "shims");
 
 // ── Types ──────────────────────────────────────────────────────────────────
 type ExitOutcome = { code: number | null; signal?: NodeJS.Signals };
@@ -84,11 +77,9 @@ function spawnWithFileOutput(command: string, cwd: string, logPath: string): {
   mkdirSync(dirname(logPath), { recursive: true });
   const fd = openSync(logPath, "w");
   // The single spawn path, whether the command finishes up front or moves to the background.
-  // The card still shows the command the model asked for, not this prefix.
-  const shellCommand = `export PATH=${JSON.stringify(SHIM_DIR)}:"$PATH"\n${command}`;
   let proc: ChildProcess;
   try {
-    proc = spawn("bash", ["-c", shellCommand], {
+    proc = spawn("bash", ["-c", command], {
       stdio: ["ignore", fd, fd],
       cwd,
       detached: true,
@@ -151,138 +142,6 @@ function waitForTask(task: Task, ms: number, signal?: AbortSignal, deliversResul
 
 function abortMessage(tail: string, logPath: string): string {
   return ["Command aborted.", tail.trim(), `Log: ${logPath}`].filter(Boolean).join("\n");
-}
-
-/* No uv on PATH? The two halves differ on purpose. `python`/`python3` are a routing
- * choice, so the shim falls back to the interpreter that was already first on PATH —
- * a machine without uv keeps a working python. Blocking pip is the policy itself, so it
- * stays blocked (the error names the uv command to use instead), exactly like upstream. */
-
-/** Python tooling uv replaces, refused before anything is spawned. Mirrors the checks in
- *  mitsuhiko/agent-stuff's uv extension, including explicit interpreter paths. */
-function uvBlockedMessage(command: string): string | null {
-  const at = String.raw`(?:^|\n|[;|&]{1,2})\s*(?:\S+\/)?`;
-  const python = String.raw`python(?:3(?:\.\d+)?)?\b[^\n;|&]*`;
-  const pip = (name: string): string => [
-    `Error: ${name} is disabled. Use uv instead:`,
-    "",
-    "  To install a package for a script: uv run --with PACKAGE python script.py",
-    "  To add a dependency to the project: uv add PACKAGE",
-  ].join("\n");
-  const rules: Array<[RegExp, string]> = [
-    [new RegExp(`${at}pip\\s*(?:$|\\s)`, "m"), pip("pip")],
-    [new RegExp(`${at}pip3\\s*(?:$|\\s)`, "m"), pip("pip3")],
-    [new RegExp(`${at}poetry\\s*(?:$|\\s)`, "m"), [
-      "Error: poetry is disabled. Use uv instead:",
-      "",
-      "  To initialize a project: uv init",
-      "  To add a dependency: uv add PACKAGE",
-      "  To sync dependencies: uv sync",
-      "  To run commands: uv run COMMAND",
-    ].join("\n")],
-    [new RegExp(`${at}${python}(?:\\s-m\\s*pip\\b|\\s-mpip\\b)`, "m"), pip("'python -m pip'")],
-    [new RegExp(`${at}${python}(?:\\s-m\\s*venv\\b|\\s-mvenv\\b)`, "m"), [
-      "Error: 'python -m venv' is disabled. Use uv instead:",
-      "",
-      "  To create a virtual environment: uv venv",
-    ].join("\n")],
-    [new RegExp(`${at}${python}(?:\\s-m\\s*py_compile\\b|\\s-mpy_compile\\b)`, "m"), [
-      "Error: 'python -m py_compile' is disabled because it writes .pyc files to __pycache__.",
-      "",
-      "  To verify syntax without bytecode output: uv run python -m ast path/to/file.py >/dev/null",
-    ].join("\n")],
-  ];
-  for (const [pattern, message] of rules) if (pattern.test(command)) return message;
-  return null;
-}
-
-/** The shim scripts, written once into SHIM_DIR. PATH interception is what makes the
- *  redirect robust: `xargs python3`, a pipeline, a nested `bash -c` all hit the shim. */
-function shimScripts(): Record<string, string> {
-  const refuse = (title: string, lines: string[]): string =>
-    `#!/usr/bin/env bash\n` +
-    `echo "Error: ${title} is disabled. Use uv instead:" >&2\n` +
-    lines.map((line) => `echo "  ${line}" >&2\n`).join("") +
-    "exit 1\n";
-  const interpreter = (name: string): string => `#!/usr/bin/env bash
-# Run this interpreter through uv, on the environment uv itself would have picked.
-#
-# Which Python a project runs on is uv's call — its own .venv, an activated venv, uv's
-# chosen interpreter — and --python does not merely pick an interpreter: uv rebuilds that
-# environment around the one it is handed, and whatever was installed in there is gone.
-# So the shim names an interpreter only when it can name the one uv would have named.
-#
-# uv identifies every python it finds on PATH by running it, so uv must never meet this
-# directory: the lookup below runs with it off PATH. The command itself keeps the PATH as
-# it is, so the shim still intercepts whatever that command spawns.
-shim_dir="$(cd "$(dirname "$0")" && pwd)"
-
-# The interpreter that was already first on PATH, this shim skipped: the last resort.
-real=""
-while IFS= read -r candidate; do
-  [ -n "$candidate" ] || continue
-  [ "$(cd "$(dirname "$candidate")" && pwd)" = "$shim_dir" ] && continue
-  real="$candidate"
-  break
-done < <(type -aP python3 2>/dev/null || type -aP python 2>/dev/null)
-
-if command -v uv >/dev/null 2>&1; then
-  # An activated environment is the environment: run in it, the way the activated python
-  # on PATH would, instead of rebuilding the project's environment around it.
-  if [ -n "\${VIRTUAL_ENV:-}" ] && { [ -x "$VIRTUAL_ENV/bin/python" ] || [ -x "$VIRTUAL_ENV/bin/python3" ]; }; then
-    exec uv run --active python "$@"
-  fi
-  # Otherwise let uv name the interpreter it would use — asked with this directory off
-  # PATH, so the question cannot come back here. Inside a project that is the project's
-  # own Python, so --python reuses its environment rather than recreating it.
-  clean_path=":$PATH:"
-  clean_path="\${clean_path//:$shim_dir:/:}"
-  clean_path="\${clean_path#:}"
-  clean_path="\${clean_path%:}"
-  target="$(PATH="$clean_path" uv python find 2>/dev/null || true)"
-  [ -n "$target" ] || target="$real"
-  if [ -n "$target" ]; then
-    exec uv run --python "$target" python "$@"
-  fi
-  exec uv run python "$@"
-fi
-# No uv: fall back to the interpreter that was already first on PATH.
-if [ -n "$real" ]; then
-  exec "$real" "$@"
-fi
-echo "Error: neither uv nor a real ${name} interpreter was found on PATH." >&2
-exit 1
-`;
-  return {
-    pip: refuse("pip", [
-      "To install a package for a script: uv run --with PACKAGE python script.py",
-      "To add a dependency to the project: uv add PACKAGE",
-    ]),
-    pip3: refuse("pip3", [
-      "To install a package for a script: uv run --with PACKAGE python script.py",
-      "To add a dependency to the project: uv add PACKAGE",
-    ]),
-    poetry: refuse("poetry", [
-      "To initialize a project: uv init",
-      "To add a dependency: uv add PACKAGE",
-      "To sync dependencies: uv sync",
-      "To run commands: uv run COMMAND",
-    ]),
-    python: interpreter("python"),
-    python3: interpreter("python3"),
-  };
-}
-
-let shimsReady = false;
-async function ensureShims(): Promise<void> {
-  if (shimsReady) return;
-  mkdirSync(SHIM_DIR, { recursive: true });
-  // Always rewrite: skipping existing files would freeze the first version ever written,
-  // so a shim fix in a later release would never take effect.
-  for (const [name, body] of Object.entries(shimScripts())) {
-    await writeFile(join(SHIM_DIR, name), body, { mode: 0o755 });
-  }
-  shimsReady = true;
 }
 
 // ── Output reading ─────────────────────────────────────────────────────────
@@ -736,9 +595,6 @@ export default function (pi: ExtensionAPI) {
     promptSnippet: `Run shell commands (long-running ones auto-background after ${AUTO_BG_LABEL})`,
     parameters: bashParamSchema,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
-      await ensureShims();
-      const blocked = uvBlockedMessage(params.command);
-      if (blocked) throw new Error(blocked);
       return runForeground(toolCallId, params.command, ctx.ui, ctx.cwd, logDir(ctx.sessionManager.getSessionId()), signal, onUpdate);
     },
   });
@@ -865,9 +721,22 @@ export default function (pi: ExtensionAPI) {
         if (action === "Kill" || action === "Force kill") {
           const reason = await ui.input(`${action} task ${label}?`, "Reason (sent to agent, optional)");
           if (reason === undefined) continue;
+          const typedReason = reason.trim();
+          const request: StopRequest = { force: action === "Force kill", user: true, reason: typedReason || task.stop?.reason };
           try {
-            if (!await stopTask(task, { force: action === "Force kill", user: true, reason: reason.trim() || task.stop?.reason })) {
+            if (!await stopTask(task, request)) {
               ui.notify("Stop timed out; the task and its log are still tracked", "warning");
+            } else if (task.stop !== request) {
+              // It finished before this stop landed. Preserve a newly typed reason without
+              // issuing a second completion report or telling Tidy that the outcome changed.
+              ui.notify(`Task ${label} had already finished`, "info");
+              if (typedReason && typedReason !== task.stop?.reason && !shuttingDown) {
+                pi.sendMessage({
+                  customType: "background-bash-stop-note",
+                  content: `The user requested stopping background task ${task.id}, but it had already finished.\nReason: ${typedReason}`,
+                  display: true,
+                }, { deliverAs: "steer", triggerTurn: true });
+              }
             }
           } catch (error) {
             ui.notify(`Could not stop task: ${errnoOf(error)}`, "error");
@@ -915,15 +784,6 @@ if (process.env.BACKGROUND_BASH_SELF_TEST === "1") {
 
   const stripped = sanitize("\u001b[31mred\u001b[0m\tplain\u0007done");
   if (stripped !== "red\tplaindone") throw new Error(`sanitize self-check failed: ${JSON.stringify(stripped)}`);
-
-  if (uvBlockedMessage("echo hi") !== null) throw new Error("uv self-check: plain command blocked");
-  if (uvBlockedMessage("pip install requests") === null) throw new Error("uv self-check: pip not blocked");
-  if (uvBlockedMessage(".venv/bin/python -m pip install requests") === null) {
-    throw new Error("uv self-check: explicit interpreter path not blocked");
-  }
-  if (uvBlockedMessage("python3 train.py --epochs 6") !== null) {
-    throw new Error("uv self-check: a plain python3 run must be redirected, not blocked");
-  }
 
   if (formatDuration(0) !== "0s") throw new Error("formatDuration 0");
   if (formatDuration(5000) !== "5s") throw new Error("formatDuration 5s");

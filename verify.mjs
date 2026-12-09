@@ -14,13 +14,8 @@
  *      included)
  *   2. `bash` takes `command` and nothing else — no run_in_background, no description, no
  *      guidelines telling the model to hand-detach work with nohup/setsid/&
- *   3. Python tooling is routed through uv, unconditionally: pip and friends are refused
- *      with the uv equivalent (explicit interpreter paths included), python3 runs through
- *      uv, without uv it falls back to the real interpreter, and other commands are
- *      untouched
- *   4. the uv shim runs a project on the project's own environment: a `.venv` built on a
- *      different interpreter than the first `python3` on PATH is used as it is, never
- *      rebuilt around that interpreter (which would throw the installed packages away)
+ *   3. ordinary shell lookup is unchanged: use the caller's PATH without routing Python
+ *      through uv or refusing pip
  *   5. a short command answers directly: no job metadata, no task, no report
  *   6. the auto-background deadline runs from spawn: a command still alive at 400 ms is
  *      backgrounded at 400 ms — not after the 2 s streaming grace — and the card names the
@@ -200,11 +195,6 @@ const task = async (params, signal) => {
 		.execute(`verify-task-${++toolCalls}`, params, signal, undefined, ctx);
 	return String(result.content[0].text);
 };
-/** The command's own output, whether it came back as the direct answer or the command had
- *  to move to the background first (a uv run can be slower than the 400 ms window). */
-const settledText = async (call) =>
-	call.id === undefined ? call.text : task({ action: "wait", taskId: call.id, seconds: 60 });
-const lineStarting = (text, prefix) => String(text).split("\n").filter((line) => line.startsWith(prefix)).at(-1) ?? "";
 const lastLine = (text) => String(text).split("\n").at(-1);
 // The card shows the command the model asked for, shortened the way taskCard does it.
 const shortOf = (command) => (command.length > 60 ? `${command.slice(0, 57)}...` : command);
@@ -251,27 +241,35 @@ check(
 	[bashTool.description, bashTool.promptSnippet].every((text) => text?.includes(`after ${AUTO_BG_LABEL}`)),
 );
 
-// ── 4c. Python tooling routed through uv: unconditional, no setting ─────────
-const uvFailure = async (command) => {
-	try {
-		await bash(command);
-		return undefined;
-	} catch (error) {
-		return String(error?.message);
-	}
-};
-const pipError = await uvFailure("pip install requests");
-const explicitPathError = await uvFailure(".venv/bin/python -m pip install requests");
+// ── 4c. The shell inherits PATH and does not intercept Python tools ────────
+const pathBin = join(WORK_DIR, "bin");
+mkdirSync(pathBin);
+for (const [name, body] of Object.entries({
+	pip: 'printf "pip %s\\n" "$*"',
+	python3: 'printf "python3 %s\\n" "$*"',
+	uv: 'echo "unexpected uv invocation" >&2; exit 90',
+})) {
+	writeFileSync(join(pathBin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+}
+const originalPath = process.env.PATH;
+const fixturePath = `${pathBin}:${originalPath}`;
+let lookupText;
+try {
+	process.env.PATH = fixturePath;
+	lookupText = (await bash('set -e; printf "%s\\n" "$PATH"; pip --version; python3 -m pip --version')).text;
+} catch (error) {
+	lookupText = String(error);
+} finally {
+	process.env.PATH = originalPath;
+}
+check(
+	"bash inherits PATH unchanged and runs pip and python3 without uv interception",
+	lookupText === `${fixturePath}\npip --version\npython3 -m pip --version`,
+	lookupText,
+);
+
 const shortCallStart = calls.messages.length;
 const plainCommand = await bash("echo plain-command-fine");
-const plainText = await settledText(plainCommand);
-check(
-	"pip is refused with uv guidance, explicit interpreter paths included",
-	/Use uv instead/.test(String(pipError)) &&
-		/Use uv instead/.test(String(explicitPathError)) &&
-		plainText.includes("plain-command-fine"),
-	JSON.stringify({ pipError, explicitPathError, plain: plainText.slice(0, 200) }),
-);
 check(
 	"a short command answers directly: no job metadata, no task, no report",
 	plainCommand.id === undefined &&
@@ -280,135 +278,6 @@ check(
 		/^plain-command-fine$/m.test(plainCommand.text) &&
 		!/auto-backgrounded/.test(plainCommand.text),
 	JSON.stringify({ id: plainCommand.id, details: plainCommand.result.details, messages: calls.messages.length - shortCallStart, text: plainCommand.text }),
-);
-
-const shimDir = join(tmpdir(), "pi-background-bash", "shims");
-const hasUv = (() => {
-	try {
-		execFileSync("which", ["uv"], { stdio: "pipe" });
-		return true;
-	} catch {
-		return false;
-	}
-})();
-const redirected = await bash(`python3 -c 'import sys; print("interpreter:", sys.executable)'`);
-const redirectedText = await settledText(redirected);
-const interpretedLine = lineStarting(redirectedText, "interpreter:");
-check(
-	"python3 runs through uv instead of stopping at the shim",
-	!hasUv || (interpretedLine.length > 0 && !interpretedLine.includes(shimDir)),
-	JSON.stringify({ hasUv, interpreter: interpretedLine, text: redirectedText.slice(0, 240) }),
-);
-
-// Without uv on PATH the routing falls back to the interpreter that was already first on
-// PATH (upstream exits 127 there). pip stays blocked, because that is the policy itself.
-// The shim directory must be named explicitly: `PATH=x cmd` resolves cmd with the new PATH.
-const noUvPath = `PATH=${JSON.stringify(shimDir)}:/usr/bin:/bin`;
-const shimmedPip = String(await uvFailure(`${noUvPath} bash -c 'pip install requests'`));
-let uvReachable = true;
-try {
-	uvReachable = String(execFileSync("bash", ["-c", `${noUvPath} command -v uv`], { encoding: "utf8" })).trim().length > 0;
-} catch {
-	uvReachable = false;
-}
-let fallbackLine = "";
-let groundTruthLine = "";
-try {
-	fallbackLine = lineStarting(
-		await settledText(await bash(`${noUvPath} python3 -c 'import sys; print("fallback:", sys.executable)'`)),
-		"fallback:",
-	);
-	groundTruthLine = lineStarting(
-		await settledText(await bash(`${noUvPath} /usr/bin/python3 -c 'import sys; print("fallback:", sys.executable)'`)),
-		"fallback:",
-	);
-} catch (error) {
-	fallbackLine = `THREW: ${error?.message}`;
-}
-check(
-	"without uv on PATH python3 falls back to the real interpreter, pip stays blocked",
-	uvReachable ||
-		(fallbackLine === groundTruthLine &&
-			fallbackLine.length > 0 &&
-			!fallbackLine.includes("command not found") &&
-			/Use uv instead/.test(shimmedPip)),
-	JSON.stringify({ uvReachable, fallbackLine, groundTruthLine, shimmedPip: shimmedPip.trim() }),
-);
-
-// ── 4d. The environment uv picks is the environment the shim runs on ────────
-// Handing uv the interpreter that happens to sit next to the shim is not a routing
-// choice: inside a project uv rebuilds that project's .venv around the interpreter it is
-// handed, so a model running plain `python3` wipes what was installed in the environment.
-// The mismatch is the point, so the check needs a project environment built on a different
-// interpreter than the first python3 on PATH; with only one interpreter there is nothing to
-// see, and the check is skipped rather than reported as a pass it did not earn.
-const realPythons = (() => {
-	const seen = [];
-	try {
-		const found = execFileSync("bash", ["-c", "type -aP python3; type -aP python"], { encoding: "utf-8" });
-		for (const line of String(found).split("\n")) {
-			const candidate = line.trim();
-			if (!candidate) continue;
-			let resolved = "";
-			try {
-				resolved = execFileSync("readlink", ["-f", candidate], { encoding: "utf-8" }).trim();
-			} catch {
-				continue;
-			}
-			// This harness may itself run under a shell whose PATH carries the shim.
-			if (!resolved || resolved.startsWith(`${shimDir}/`) || seen.includes(resolved)) continue;
-			seen.push(resolved);
-		}
-	} catch {
-		/* no python3 on PATH at all */
-	}
-	return seen;
-})();
-const uvProject = join(WORK_DIR, "uv-project");
-const uvProjectVenv = join(uvProject, ".venv");
-const uvProjectCheckable = hasUv && realPythons.length > 1;
-let projectRunText = "";
-let projectVenvBefore = "";
-let projectVenvAfter = "";
-try {
-	if (uvProjectCheckable) {
-		mkdirSync(uvProject, { recursive: true });
-		writeFileSync(
-			join(uvProject, "pyproject.toml"),
-			'[project]\nname = "uv-project"\nversion = "0.0.0"\nrequires-python = ">=3.8"\n',
-		);
-		execFileSync("uv", ["venv", uvProjectVenv, "--python", realPythons[1], "-q"], { stdio: "pipe" });
-		// A package only this environment has: a rebuild starts from the manifest and loses it.
-		const sitePackages = execFileSync(
-			"bash",
-			["-c", `ls -d ${JSON.stringify(join(uvProjectVenv, "lib"))}/python*/site-packages`],
-			{ encoding: "utf-8" },
-		).trim();
-		mkdirSync(join(sitePackages, "verify_marker"), { recursive: true });
-		writeFileSync(join(sitePackages, "verify_marker", "__init__.py"), 'VALUE = "survived"\n');
-		projectVenvBefore = execFileSync("readlink", ["-f", join(uvProjectVenv, "bin", "python")], {
-			encoding: "utf-8",
-		}).trim();
-		projectRunText = await settledText(
-			await bash(
-				`cd ${JSON.stringify(uvProject)} && python3 -c 'import sys, verify_marker; print("project:", sys.executable, verify_marker.VALUE)'`,
-			),
-		);
-		projectVenvAfter = execFileSync("readlink", ["-f", join(uvProjectVenv, "bin", "python")], {
-			encoding: "utf-8",
-		}).trim();
-	}
-} catch (error) {
-	projectRunText = `THREW: ${error?.message}`;
-}
-check(
-	"the shim runs a project on the project's own environment, without rebuilding it",
-	!uvProjectCheckable ||
-		(projectRunText.includes(`${uvProjectVenv}/bin/python`) &&
-			projectRunText.includes("survived") &&
-			projectVenvBefore === realPythons[1] &&
-			projectVenvAfter === projectVenvBefore),
-	JSON.stringify({ realPythons, projectVenvBefore, projectVenvAfter, projectRun: projectRunText.slice(0, 300) }),
 );
 
 // ── 5. Auto-background: the deadline runs from spawn, and the card says it ──
@@ -650,6 +519,45 @@ check(
 		menuItems.some((item) => item.includes(stubbornCall.id.slice(-8)) && /· killed$/.test(item)),
 	JSON.stringify(menuItems),
 );
+const waitingVictim = await bash("exec sleep 30");
+const waitingOnVictim = task({ action: "wait", taskId: waitingVictim.id, seconds: 5 });
+pickedKill = false;
+await commands.get("bg").handler(undefined, ctx);
+const stoppedWait = await waitingOnVictim;
+const stoppedWaitReports = cardsFor(waitingVictim.id);
+check(
+	"a user kill puts the reason in the active wait result without a second wake",
+	lastLine(stoppedWait) === `Status: killed by user: ${KILL_REASON}` &&
+		stoppedWaitReports.length === 1 && stoppedWaitReports[0]?.opts?.triggerTurn === false,
+	JSON.stringify({ stoppedWait, reports: stoppedWaitReports }),
+);
+
+// Hold the reason prompt open and let the task exit naturally before submission.
+const allowExit = join(WORK_DIR, "allow-exit");
+const finishingCall = await bash(`while [ ! -f ${JSON.stringify(allowExit)} ]; do sleep 0.05; done`);
+const originalInput = ui.input;
+let submitReason;
+ui.input = () => new Promise((resolve) => { submitReason = resolve; });
+pickedKill = false;
+const bgWithOpenPrompt = commands.get("bg").handler(undefined, ctx);
+const promptOpened = await until(() => submitReason !== undefined);
+writeFileSync(allowExit, "");
+const finishedBeforeSubmit = await until(() => cardsFor(finishingCall.id).length === 1);
+const lateReason = "No longer need this result";
+submitReason?.(lateReason);
+await bgWithOpenPrompt;
+ui.input = originalInput;
+const lateNote = calls.messages.find((m) => m.customType === "background-bash-stop-note" && m.content.includes(finishingCall.id));
+check(
+	"a reason submitted after natural completion is steered without a second completion report",
+	promptOpened && finishedBeforeSubmit && cardsFor(finishingCall.id).length === 1 &&
+		cardsFor(finishingCall.id)[0]?.details?.status === "completed" &&
+		lateNote?.content.includes("already finished") && lateNote.content.includes(lateReason) &&
+		lateNote.display === true && lateNote.opts?.deliverAs === "steer" && lateNote.opts?.triggerTurn === true &&
+		lateNote.details?.backgroundJob === undefined,
+	JSON.stringify({ report: cardsFor(finishingCall.id), lateNote }),
+);
+
 // The output view moved out of this extension: /bg must be calling the shared viewer, so
 // nothing here draws its own editor any more.
 const viewer = await import(pathToFileURL(join(HERE, "lib", "live-log.ts")).href).catch((error) => ({ error }));
