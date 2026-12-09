@@ -2,51 +2,58 @@
 /**
  * verify.mjs — the regression net for this extension.
  *
- * It covers the two defects that were reported against it and the surgical fixes
- * around them:
+ * One entry and one exit. `bash` takes a single `command`; a command still running
+ * BACKGROUND_BASH_AUTO_BG_MS after it was *spawned* (400 ms here) keeps its pid and its
+ * log and is handed to the background. Every backgrounded job — however it ends — sends
+ * exactly one report carrying `details.backgroundJob`: either a waking steer, when the
+ * outcome has to reach the model as a turn, or a quiet report, when the model already
+ * got the outcome from a wait or from a deliberate stop.
  *
- *   1. the module parses and loads (type stripping plus the whole import graph)
- *   2. the bash guidance keeps long work inside the tracked shell instead of
- *      telling the model to hand-detach it with nohup/setsid/&
- *   3. completion notices always ride along with the run (`steer`), never an end-of-turn
- *      follow-up that can be dropped — and never suppressed just because the task was quick
- *   4. a task with a `background_task wait` in flight produces NO completion card,
- *      because that wait's own result already carries the same outcome
- *   5. a task stopped on purpose reports nothing
- *   6. a killed auto-backgrounded (direct) task reports nothing
- *   7. the widget and status line clear once nothing is running
- *   8. card shape: description (command, id) -> tail -> log path -> outcome LAST, with
- *      the three ways out repeated while a task still runs and nothing else
- *   9. cards carry sanitized output: escape sequences never reach the model
- *  10. `background_task output` is gone; an unknown action fails loudly instead of
- *      falling into the kill branch
- *  11. a bounded wait hands back a snapshot (status + tail + log path) and leaves the task
- *      alone; a wait that timed out does NOT swallow the completion card
- *  12. the log of a task killed on purpose survives, so the path on its card stays valid
- *  13. one representation: every task is a detached process with a log under the session
- *      directory, and shutdown kills the lot — nothing is restored on the next start
- *  14. the wait paths the model can actually hit: waiting on a task that already finished,
- *      and aborting a wait — the latter must hand the task back to the completion card
- *  15. aborting a foreground command kills it (SIGKILL to its process group, the way the
- *      built-in bash tool does) instead of letting it run to completion
- *  16. Python tooling is routed through uv, unconditionally: pip and friends are refused
+ * Covered here:
+ *   1. the module loads (type stripping plus the whole import graph, the /bg viewer
+ *      included)
+ *   2. `bash` takes `command` and nothing else — no run_in_background, no description, no
+ *      guidelines telling the model to hand-detach work with nohup/setsid/&
+ *   3. Python tooling is routed through uv, unconditionally: pip and friends are refused
  *      with the uv equivalent (explicit interpreter paths included), python3 runs through
  *      uv, without uv it falls back to the real interpreter, and other commands are
  *      untouched
- *  17. the completion notice renders as a card (Status title, command row, collapsed body
- *      behind the real expand hint, log footer), the status line carries its `Status: `
- *      prefix, and an entry written before the card existed still renders its text
- *  18. the uv shim runs a project on the project's own environment: a `.venv` built on a
+ *   4. the uv shim runs a project on the project's own environment: a `.venv` built on a
  *      different interpreter than the first `python3` on PATH is used as it is, never
  *      rebuilt around that interpreter (which would throw the installed packages away)
+ *   5. a short command answers directly: no job metadata, no task, no report
+ *   6. the auto-background deadline runs from spawn: a command still alive at 400 ms is
+ *      backgrounded at 400 ms — not after the 2 s streaming grace — and the card names the
+ *      task, shows its tail, its full log and the ways out
+ *   7. a foreground command is not a background task until it moves: `list` does not
+ *      mention it, and once it does move, the wait that sees the outcome leaves the
+ *      report quiet (no second wake)
+ *   8. `background_task kill` waits for the whole process group, answers in one line
+ *      (`Background task ID: stopped. Log: …`) and keeps the log, so the path on the card
+ *      stays valid
+ *   9. a stop the process group ignores times out — while the shell is already dead and
+ *      its TERM-ignoring child is not — and says to retry with force: true; force stops it
+ *  10. one report per job, always: the report carries the job id and the exact toolCallId
+ *      that spawned it, and a deliberate tool stop does not wake the agent
+ *  11. a wait that timed out, or was aborted, leaves the wake to the completion report
+ *  12. /bg's Kill sends the typed reason as a drawn steer; its Show Output is the shared
+ *      live-log viewer
+ *  13. the wait paths the model can hit: a snapshot (wait 0), a bounded wait, a wait on a
+ *      finished task, a bounded wait that does not swallow the card
+ *  14. cards: description (command, id) -> tail -> log -> outcome LAST, evidence-sized for
+ *      a failure, head-and-tail with the middle named, terminal escapes stripped
+ *  15. a foreground command: abort (Escape) kills its whole group, a death by signal is
+ *      reported as such with the output it managed to print, a non-zero exit throws
+ *  16. the widget and the status line clear once nothing is running
+ *  17. shutdown awaits the process group, kills every live task and reports without waking
+ *  18. the completion notice renders as a card (Status title, command row, collapsed body
+ *      behind the real expand hint, log footer), the frame follows the outcome, and an
+ *      entry written before the card existed still renders its text
  *
- * Not covered here, because it cannot be triggered deterministically: a kill that
- * fails with something other than ESRCH must leave the watcher armed (see the
- * "Signal first" comment in the kill action).
- *
- * Isolation: HOME and PI_CODING_AGENT_DIR point into a temp dir, the session id is
- * random, and the task/output directories this run creates are removed at the end.
- * Run it with `node verify.mjs` (or `npm test`); it takes a few seconds.
+ * Isolation: HOME and PI_CODING_AGENT_DIR point into a temp dir, the session id is random,
+ * and the log directory this run creates is removed at the end. Run it with
+ * `PI_SDK_DIR=... npm test` (or `node verify.mjs`); it takes about half a minute, the
+ * force-stop checks waiting out their timeouts like the real ones.
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -86,14 +93,14 @@ registerHooks({
 	},
 });
 
-// ── 1. A throwaway HOME, a random session, and fast background windows ───────
+// ── 1. A throwaway HOME, a random session, and a 400 ms background window ────
+const AUTO_BG_MS = 400;
 const HOME = join(tmpdir(), `pi-background-bash-verify-${process.pid}`);
 const AGENT_DIR = join(HOME, ".pi", "agent");
 mkdirSync(AGENT_DIR, { recursive: true });
 process.env.HOME = HOME;
 process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
-// Outlive the 2s quick-completion window by a hair, then auto-background.
-process.env.BACKGROUND_BASH_AUTO_BG_MS = "400";
+process.env.BACKGROUND_BASH_AUTO_BG_MS = String(AUTO_BG_MS);
 // Let the extension's own inline self-check run as part of this harness.
 process.env.BACKGROUND_BASH_SELF_TEST = "1";
 
@@ -101,6 +108,8 @@ const SESSION_ID = `verify-${process.pid}-${Math.random().toString(16).slice(2, 
 const WORK_DIR = join(HOME, "work");
 mkdirSync(WORK_DIR, { recursive: true });
 const TASK_ROOT = join(tmpdir(), "pi-background-bash", Buffer.from(SESSION_ID).toString("base64url"));
+// The card can only say whole seconds; 400 ms rounds down, so the floor is what it prints.
+const AUTO_BG_LABEL = `${Math.max(1, Math.round(AUTO_BG_MS / 1000))}s`;
 
 const checks = [];
 const check = (name, ok, detail) => {
@@ -115,6 +124,7 @@ const until = async (predicate, timeoutMs = 8_000) => {
 	}
 	return predicate();
 };
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ── 2. A stub Pi host: record tools, messages and UI frames ─────────────────
 const tools = new Map();
@@ -123,11 +133,13 @@ const commands = new Map();
 const calls = { messages: [], status: [], widgets: [] };
 const KILL_REASON = "理由能不能送到";
 let pickedKill = false;
+const selectCalls = [];
 const ui = {
 	setWidget: (key, value) => calls.widgets.push([key, value]),
 	setStatus: (key, value) => calls.status.push([key, value]),
 	notify: () => {},
-	select: async (_title, items) => {
+	select: async (title, items) => {
+		selectCalls.push({ title, items });
 		if (pickedKill) return undefined;
 		const kill = items.find((item) => item === "Kill");
 		if (kill !== undefined) {
@@ -158,11 +170,47 @@ const isAlivePid = (pid) => {
 		return false;
 	}
 };
-const idOf = (text) => String(text).match(/\(([0-9a-f]{16}|bg-[0-9a-f]{8})\)/)?.[1];
-const run = (name, params, signal) => tools.get(name).execute("verify", params, signal, undefined, ctx);
+const groupAlive = (pid) => {
+	try {
+		process.kill(-pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+};
 const lastStatus = () => calls.status.at(-1)?.[1];
 
-// ── 3. Load the extension and register its tools ────────────────────────────
+// ── 3. Call the two tools the way Pi does: a distinct toolCallId per call ────
+// Every backgrounded job is remembered with the toolCallId that spawned it, so the
+// reports can be matched back to the exact call instead of to a count.
+const jobs = new Map();
+const jobOf = (result) => result.details?.backgroundJobs?.[0];
+let toolCalls = 0;
+const bash = async (command, signal, onUpdate) => {
+	const toolCallId = `verify-call-${++toolCalls}`;
+	const startedAt = Date.now();
+	const result = await tools.get("bash").execute(toolCallId, { command }, signal, onUpdate, ctx);
+	const job = jobOf(result);
+	if (job) jobs.set(job.id, toolCallId);
+	return { toolCallId, result, job, id: job?.id, text: String(result.content[0].text), elapsed: Date.now() - startedAt };
+};
+const task = async (params, signal) => {
+	const result = await tools
+		.get("background_task")
+		.execute(`verify-task-${++toolCalls}`, params, signal, undefined, ctx);
+	return String(result.content[0].text);
+};
+/** The command's own output, whether it came back as the direct answer or the command had
+ *  to move to the background first (a uv run can be slower than the 400 ms window). */
+const settledText = async (call) =>
+	call.id === undefined ? call.text : task({ action: "wait", taskId: call.id, seconds: 60 });
+const lineStarting = (text, prefix) => String(text).split("\n").filter((line) => line.startsWith(prefix)).at(-1) ?? "";
+const lastLine = (text) => String(text).split("\n").at(-1);
+// The card shows the command the model asked for, shortened the way taskCard does it.
+const shortOf = (command) => (command.length > 60 ? `${command.slice(0, 57)}...` : command);
+const listed = (text, id) => String(text).split("\n").some((line) => line.startsWith(`${id} `));
+
+// ── 4. Load the extension and register its tools ────────────────────────────
 try {
 	const module = await import(pathToFileURL(EXTENSION).href);
 	module.default(pi);
@@ -173,22 +221,36 @@ try {
 	);
 } catch (error) {
 	check("the module loads and registers bash + background_task", false, error.stack);
-	console.log("\nFAIL: the extension did not load");
+	const hint = /live-log/.test(String(error?.stack))
+		? "\n     (/bg's viewer is imported from lib/live-log.ts; the extension cannot load without it)"
+		: "";
+	console.log(`\nFAIL: the extension did not load${hint}`);
 	rmSync(HOME, { recursive: true, force: true });
 	process.exit(1);
 }
 
+// ── 4b. `bash` is one parameter, and nothing invites hand-detaching ─────────
+const bashTool = tools.get("bash");
+const bashParams = bashTool.parameters;
 check(
-	"the bash tool carries no guidelines: the cards (6e) and the schema do the work",
-	(tools.get("bash").promptGuidelines ?? []).length === 0 &&
-		/run_in_background/.test(JSON.stringify(tools.get("bash").parameters)) &&
-		!/no[hu]up|setsid|disown/i.test(tools.get("bash").description),
+	"bash takes `command` and nothing else: no run_in_background, no description",
+	JSON.stringify(Object.keys(bashParams.properties ?? {})) === '["command"]' &&
+		bashParams.additionalProperties === false &&
+		JSON.stringify(bashParams.required) === '["command"]' &&
+		!/run_in_background|no[hu]up|setsid|disown/i.test(bashTool.description),
+	JSON.stringify({ properties: Object.keys(bashParams.properties ?? {}), additional: bashParams.additionalProperties, description: bashTool.description }),
+);
+check(
+	"bash carries no guidelines and no background parameter in any form",
+	(bashTool.promptGuidelines ?? []).length === 0 &&
+		!/run_in_background/.test(JSON.stringify(bashTool.parameters)),
+	JSON.stringify(bashTool.promptGuidelines),
 );
 
-// ── 3b. Python tooling routed through uv: unconditional, no setting ─────────
+// ── 4c. Python tooling routed through uv: unconditional, no setting ─────────
 const uvFailure = async (command) => {
 	try {
-		await run("bash", { command });
+		await bash(command);
 		return undefined;
 	} catch (error) {
 		return String(error?.message);
@@ -196,13 +258,24 @@ const uvFailure = async (command) => {
 };
 const pipError = await uvFailure("pip install requests");
 const explicitPathError = await uvFailure(".venv/bin/python -m pip install requests");
-const plainCommand = await run("bash", { command: "echo plain-command-fine" });
+const shortCallStart = calls.messages.length;
+const plainCommand = await bash("echo plain-command-fine");
+const plainText = await settledText(plainCommand);
 check(
 	"pip is refused with uv guidance, explicit interpreter paths included",
 	/Use uv instead/.test(String(pipError)) &&
 		/Use uv instead/.test(String(explicitPathError)) &&
-		String(plainCommand.content[0].text).includes("plain-command-fine"),
-	JSON.stringify({ pipError, explicitPathError, plain: plainCommand.content[0].text }),
+		plainText.includes("plain-command-fine"),
+	JSON.stringify({ pipError, explicitPathError, plain: plainText.slice(0, 200) }),
+);
+check(
+	"a short command answers directly: no job metadata, no task, no report",
+	plainCommand.id === undefined &&
+		plainCommand.result.details === undefined &&
+		calls.messages.length === shortCallStart &&
+		/^plain-command-fine$/m.test(plainCommand.text) &&
+		!/auto-backgrounded/.test(plainCommand.text),
+	JSON.stringify({ id: plainCommand.id, details: plainCommand.result.details, messages: calls.messages.length - shortCallStart, text: plainCommand.text }),
 );
 
 const shimDir = join(tmpdir(), "pi-background-bash", "shims");
@@ -214,14 +287,13 @@ const hasUv = (() => {
 		return false;
 	}
 })();
-const redirected = await run("bash", {
-	command: `python3 -c 'import sys; print("interpreter:", sys.executable)'`,
-});
-const redirectedText = String(redirected.content[0].text);
+const redirected = await bash(`python3 -c 'import sys; print("interpreter:", sys.executable)'`);
+const redirectedText = await settledText(redirected);
+const interpretedLine = lineStarting(redirectedText, "interpreter:");
 check(
-	"python3 runs through uv instead of the shim",
-	!hasUv || (redirectedText.includes("interpreter:") && !redirectedText.includes(shimDir)),
-	JSON.stringify({ hasUv, redirected: redirectedText.slice(0, 240) }),
+	"python3 runs through uv instead of stopping at the shim",
+	!hasUv || (interpretedLine.length > 0 && !interpretedLine.includes(shimDir)),
+	JSON.stringify({ hasUv, interpreter: interpretedLine, text: redirectedText.slice(0, 240) }),
 );
 
 // Without uv on PATH the routing falls back to the interpreter that was already first on
@@ -235,31 +307,31 @@ try {
 } catch {
 	uvReachable = false;
 }
-let fallbackText = "";
-let groundTruthText = "";
+let fallbackLine = "";
+let groundTruthLine = "";
 try {
-	fallbackText = String(
-		(await run("bash", { command: `${noUvPath} python3 -c 'import sys; print("fallback:", sys.executable)'` }))
-			.content[0].text,
+	fallbackLine = lineStarting(
+		await settledText(await bash(`${noUvPath} python3 -c 'import sys; print("fallback:", sys.executable)'`)),
+		"fallback:",
 	);
-	groundTruthText = String(
-		(await run("bash", { command: `${noUvPath} /usr/bin/python3 -c 'import sys; print("fallback:", sys.executable)'` }))
-			.content[0].text,
+	groundTruthLine = lineStarting(
+		await settledText(await bash(`${noUvPath} /usr/bin/python3 -c 'import sys; print("fallback:", sys.executable)'`)),
+		"fallback:",
 	);
 } catch (error) {
-	fallbackText = `THREW: ${error?.message}`;
+	fallbackLine = `THREW: ${error?.message}`;
 }
 check(
 	"without uv on PATH python3 falls back to the real interpreter, pip stays blocked",
 	uvReachable ||
-		(fallbackText === groundTruthText &&
-			fallbackText.includes("fallback:") &&
-			!fallbackText.includes("command not found") &&
+		(fallbackLine === groundTruthLine &&
+			fallbackLine.length > 0 &&
+			!fallbackLine.includes("command not found") &&
 			/Use uv instead/.test(shimmedPip)),
-	JSON.stringify({ uvReachable, fallbackText, groundTruthText, shimmedPip: shimmedPip.trim() }),
+	JSON.stringify({ uvReachable, fallbackLine, groundTruthLine, shimmedPip: shimmedPip.trim() }),
 );
 
-// ── 3c. The environment uv picks is the environment the shim runs on ────────
+// ── 4d. The environment uv picks is the environment the shim runs on ────────
 // Handing uv the interpreter that happens to sit next to the shim is not a routing
 // choice: inside a project uv rebuilds that project's .venv around the interpreter it is
 // handed, so a model running plain `python3` wipes what was installed in the environment.
@@ -269,8 +341,8 @@ check(
 const realPythons = (() => {
 	const seen = [];
 	try {
-		const listed = execFileSync("bash", ["-c", "type -aP python3; type -aP python"], { encoding: "utf-8" });
-		for (const line of listed.split("\n")) {
+		const found = execFileSync("bash", ["-c", "type -aP python3; type -aP python"], { encoding: "utf-8" });
+		for (const line of String(found).split("\n")) {
 			const candidate = line.trim();
 			if (!candidate) continue;
 			let resolved = "";
@@ -313,10 +385,11 @@ try {
 		projectVenvBefore = execFileSync("readlink", ["-f", join(uvProjectVenv, "bin", "python")], {
 			encoding: "utf-8",
 		}).trim();
-		const projectRun = await run("bash", {
-			command: `cd ${JSON.stringify(uvProject)} && python3 -c 'import sys, verify_marker; print("project:", sys.executable, verify_marker.VALUE)'`,
-		});
-		projectRunText = String(projectRun.content[0].text);
+		projectRunText = await settledText(
+			await bash(
+				`cd ${JSON.stringify(uvProject)} && python3 -c 'import sys, verify_marker; print("project:", sys.executable, verify_marker.VALUE)'`,
+			),
+		);
 		projectVenvAfter = execFileSync("readlink", ["-f", join(uvProjectVenv, "bin", "python")], {
 			encoding: "utf-8",
 		}).trim();
@@ -334,123 +407,351 @@ check(
 	JSON.stringify({ realPythons, projectVenvBefore, projectVenvAfter, projectRun: projectRunText.slice(0, 300) }),
 );
 
-// ── 4. Explicit background task: completion arrives as steer ────────────────
-const quick = await run("bash", { command: "echo hello-from-a-background-task", run_in_background: true });
-const quickId = idOf(quick.content[0].text);
-const quickCard = quickId ? (await until(() => cardsFor(quickId).length === 1), cardsFor(quickId)[0]) : undefined;
+// ── 5. Auto-background: the deadline runs from spawn, and the card says it ──
+// `exec` on purpose: the pid that ran the command is the pid of the sleep, so the kill
+// check below has one process group and no orphaned half of a pipeline to explain.
+const autoPidFile = join(HOME, "auto-bg-pid");
+const autoCommand = `echo $$ > ${autoPidFile}; echo warming up; exec sleep 30`;
+const autoBg = await bash(autoCommand);
+const autoPid = Number(readFileSync(autoPidFile, "utf-8").trim());
+const autoLines = autoBg.text.split("\n");
+const autoLogPath = String(autoLines[0].split("full log: ")[1] ?? "");
 check(
-	"a background task that finishes immediately still reports its outcome",
-	quickId !== undefined &&
-		cardsFor(quickId).length === 1 &&
-		String(quickCard?.content).includes("hello-from-a-background-task") &&
-		String(quickCard?.content).split("\n").at(-1) === "Status: completed",
-	JSON.stringify({ id: quickId, cards: cardsFor(quickId).length, card: quickCard?.content }),
+	"a command still running at BACKGROUND_BASH_AUTO_BG_MS is backgrounded at that deadline, counted from spawn",
+	autoBg.id !== undefined &&
+		/^bg-[0-9a-f]{8}$/.test(autoBg.id) &&
+		autoBg.elapsed >= AUTO_BG_MS - 100 &&
+		autoBg.elapsed < 2_000 &&
+		isAlivePid(autoPid),
+	JSON.stringify({ id: autoBg.id, elapsed: autoBg.elapsed, alive: isAlivePid(autoPid), text: autoBg.text.slice(0, 200) }),
+);
+check(
+	"the auto-background card names the task, its tail, its full log and the ways out",
+	autoLines.length === 6 &&
+		autoLines[0] ===
+			`⟳ "${shortOf(autoCommand)}" (${autoBg.id}) — auto-backgrounded after ${AUTO_BG_LABEL}; still running; full log: ${TASK_ROOT}/${autoBg.id}.log` &&
+		autoLines[1] === "warming up" &&
+		autoLines[2] ===
+			`Depends on this result? → background_task wait ${autoBg.id} [seconds] — status, tail, log path; the task keeps running` &&
+		autoLines[3] === "Otherwise, continue independent work or end the turn; completion is reported automatically." &&
+		autoLines[4] === `Need a progress check? → background_task wait ${autoBg.id} 0, or read the log path above` &&
+		autoLines[5] === `Decided it is wrong or unwanted? → background_task kill ${autoBg.id}`,
+	JSON.stringify({ lines: autoLines }),
+);
+const autoJob = jobOf(autoBg.result);
+check(
+	"the auto-background answer hands the job metadata back to Pi, once",
+	Boolean(autoBg.result.details?.backgroundJobs) &&
+		autoBg.result.details.backgroundJobs.length === 1 &&
+		autoJob.id === autoBg.id &&
+		autoJob.command === autoCommand &&
+		autoJob.name === shortOf(autoCommand) &&
+		autoJob.cwd === WORK_DIR &&
+		typeof autoJob.startTime === "number",
+	JSON.stringify(autoJob),
+);
+const listRightAfterMove = await task({ action: "list" });
+check(
+	"a backgrounded task is listed by id and age",
+	listed(listRightAfterMove, autoBg.id),
+	listRightAfterMove,
 );
 
-const launched = await run("bash", { command: "sleep 2.5; echo slow-enough-to-report", run_in_background: true });
-const firstId = idOf(launched.content[0].text);
-const firstCard = firstId ? (await until(() => cardsFor(firstId).length > 0), cardsFor(firstId)[0]) : undefined;
+// ── 6. kill waits for the group, answers in one line, keeps the log ─────────
+const stoppedText = await task({ action: "kill", taskId: autoBg.id });
 check(
-	"a slower background task reports completion with steer",
-	firstId !== undefined &&
-		firstCard?.opts?.deliverAs === "steer" &&
-		firstCard?.opts?.triggerTurn === true,
-	JSON.stringify({ id: firstId, text: launched.content[0].text, opts: firstCard?.opts }),
+	"kill waits for the whole group and says stopped with the log path",
+	stoppedText === `Background task ${autoBg.id}: stopped. Log: ${autoLogPath}` &&
+		// Read straight after the tool returned: the group is already gone, not dying.
+		!isAlivePid(autoPid) &&
+		!groupAlive(autoPid),
+	JSON.stringify({ text: stoppedText, alive: isAlivePid(autoPid), group: groupAlive(autoPid) }),
+);
+await until(() => cardsFor(autoBg.id).length === 1);
+const stopReport = cardsFor(autoBg.id)[0];
+check(
+	"a deliberate tool stop leaves one renderable Tidy report without a steer",
+	cardsFor(autoBg.id).length === 1 &&
+		stopReport?.display === true &&
+		stopReport?.opts?.deliverAs === undefined &&
+		stopReport?.opts?.triggerTurn === false &&
+		lastLine(String(stopReport?.content)) === "Status: killed" &&
+		stopReport?.details?.backgroundJob?.status === "killed",
+	JSON.stringify({ reports: cardsFor(autoBg.id).length, display: stopReport?.display, opts: stopReport?.opts, lines: String(stopReport?.content).split("\n") }),
+);
+check(
+	"the log of a task stopped on purpose survives, so its card path stays valid",
+	existsSync(autoLogPath),
+	autoLogPath,
 );
 
-// ── 5. A wait in flight suppresses the duplicate card ───────────────────────
-const waited = await run("bash", { command: "sleep 2.5; echo waited-to-the-end", run_in_background: true });
-const waitId = idOf(waited.content[0].text);
-const pendingWait = waitId
-	? run("background_task", { action: "wait", taskId: waitId })
-	: Promise.resolve({ content: [{ text: "no task id was reported" }] });
-const waitResult = await pendingWait;
-await new Promise((resolve) => setTimeout(resolve, 400));
+// ── 7. A wait that sees the outcome leaves a quiet report ───────────────
+const waitedCall = await bash("echo wait-me; sleep 2.5");
+const waitText = await task({ action: "wait", taskId: waitedCall.id });
+await until(() => cardsFor(waitedCall.id).length === 1);
+const waitedReport = cardsFor(waitedCall.id)[0];
 check(
-	"a wait in flight suppresses the duplicate card",
-	waitId !== undefined &&
-		String(waitResult.content[0].text).includes("completed") &&
-		cardsFor(waitId).length === 0,
-	JSON.stringify({ id: waitId, result: waitResult.content[0].text, cards: cardsFor(waitId).length }),
+	"a wait that got the outcome reports it, and the report does not wake the model again",
+	waitText ===
+		`"echo wait-me; sleep 2.5" (2s, ${waitedCall.id})\nwait-me\nLog: ${TASK_ROOT}/${waitedCall.id}.log\nStatus: completed` &&
+		cardsFor(waitedCall.id).length === 1 &&
+		waitedReport?.display === true &&
+		waitedReport?.opts?.deliverAs === undefined &&
+		waitedReport?.opts?.triggerTurn === false &&
+		waitedReport?.details?.backgroundJob?.status === "done" &&
+		waitedReport?.details?.backgroundJob?.exitCode === 0,
+	JSON.stringify({ id: waitedCall.id, wait: waitText, reports: cardsFor(waitedCall.id).length, opts: waitedReport?.opts }),
 );
-
-// ── 5b. A bounded wait hands back a snapshot; a timeout keeps the card ─────
-const snapshot = await run("bash", { command: "echo started-work; sleep 3.5; echo finished-work", run_in_background: true });
-const snapshotId = idOf(snapshot.content[0].text);
-await new Promise((resolve) => setTimeout(resolve, 400)); // let the first line land
-const peek = snapshotId
-	? await run("background_task", { action: "wait", taskId: snapshotId, seconds: 0 })
-	: { content: [{ text: "" }] };
-const peekText = String(peek.content[0].text);
-check(
-	"wait 0 returns status, tail and log path, and leaves the task running",
-	snapshotId !== undefined &&
-		peekText.includes("started-work") &&
-		peekText.includes("Log: ") &&
-		peekText.split("\n").at(-1) === "Status: still running after 0s (not a failure; the task is unaffected)",
-	JSON.stringify({ id: snapshotId, text: peekText }),
-);
-
-const bounded = snapshotId
-	? await run("background_task", { action: "wait", taskId: snapshotId, seconds: 1 })
-	: { content: [{ text: "" }] };
-const boundedText = String(bounded.content[0].text);
-const laterCard = snapshotId ? (await until(() => cardsFor(snapshotId).length === 1, 8_000), cardsFor(snapshotId)[0]) : undefined;
-check(
-	"a wait that timed out does not swallow the completion card",
-	snapshotId !== undefined &&
-		boundedText.split("\n").at(-1) === "Status: still running after 1s (not a failure; the task is unaffected)" &&
-		cardsFor(snapshotId).length === 1 &&
-		String(laterCard?.content).split("\n").at(-1) === "Status: completed",
-	JSON.stringify({ id: snapshotId, wait: boundedText, cards: cardsFor(snapshotId).length, card: laterCard?.content }),
-);
-
-// ── 5c. Waiting on a task that already finished ────────────────────────────
-const afterTheFact = firstId
-	? await run("background_task", { action: "wait", taskId: firstId, seconds: 0 })
-	: { content: [{ text: "" }] };
-const afterText = String(afterTheFact.content[0].text);
-const afterLines = afterText.split("\n");
-const afterLogIndex = afterLines.findIndex((line) => line.startsWith("Log: "));
 check(
 	"waiting on a finished task returns the same shape, immediately",
-	firstId !== undefined &&
-		afterLines.at(-1) === "Status: completed" &&
-		afterLogIndex > 0 &&
-		afterLines[afterLogIndex - 1].includes("slow-enough-to-report") &&
-		afterLines[0].includes(firstId),
-	JSON.stringify({ id: firstId, text: afterText }),
+	(await task({ action: "wait", taskId: waitedCall.id, seconds: 0 })) === waitText,
+	await task({ action: "wait", taskId: waitedCall.id, seconds: 0 }),
 );
 
-// ── 5d. An aborted wait must not swallow the completion card ───────────────
-const cancelTask = await run("bash", { command: "echo cancel-me; sleep 2.5", run_in_background: true });
-const cancelId = idOf(cancelTask.content[0].text);
-const controller = new AbortController();
-const cancelledWait = cancelId
-	? run("background_task", { action: "wait", taskId: cancelId, seconds: 30 }, controller.signal)
-	: Promise.resolve({ content: [{ text: "" }] });
-await new Promise((resolve) => setTimeout(resolve, 300));
-controller.abort();
-const cancelled = await cancelledWait;
-const cancelledText = String(cancelled.content[0].text);
-const cancelCard = cancelId
-	? (await until(() => cardsFor(cancelId).length === 1, 8_000), cardsFor(cancelId)[0])
-	: undefined;
+// ── 7b. A wait that timed out leaves the wake to the report ────────────────
+const timeoutCall = await bash("echo timeout-me; sleep 2.5");
+const timeoutText = await task({ action: "wait", taskId: timeoutCall.id, seconds: 1 });
+const timeoutReported = await until(() => cardsFor(timeoutCall.id).length === 1);
+const timeoutReport = cardsFor(timeoutCall.id)[0];
+check(
+	"a wait that timed out hands back a snapshot and still lets the report through, drawn once",
+	lastLine(timeoutText) === "Status: still running after 1s (not a failure; the task is unaffected)" &&
+		timeoutText.includes("timeout-me") &&
+		timeoutReported &&
+		cardsFor(timeoutCall.id).length === 1 &&
+		timeoutReport?.display === true &&
+		timeoutReport?.opts?.deliverAs === "steer" &&
+		timeoutReport?.opts?.triggerTurn === true &&
+		lastLine(String(timeoutReport?.content)) === "Status: completed",
+	JSON.stringify({ id: timeoutCall.id, wait: timeoutText, reports: cardsFor(timeoutCall.id).length, opts: timeoutReport?.opts }),
+);
+
+// ── 7c. An aborted wait leaves the wake to the report ──────────────────────
+const cancelCall = await bash("echo cancel-me; sleep 2.5");
+const cancelController = new AbortController();
+const cancelledWait = task({ action: "wait", taskId: cancelCall.id, seconds: 30 }, cancelController.signal);
+await sleep(300);
+cancelController.abort();
+const cancelledText = await cancelledWait;
+const cancelReported = await until(() => cardsFor(cancelCall.id).length === 1);
+const cancelReport = cardsFor(cancelCall.id)[0];
 check(
 	"an aborted wait reports itself cancelled and still lets the card through",
-	cancelId !== undefined &&
-		cancelledText.split("\n").at(-1) === "Status: wait cancelled after 0s; still running, unaffected" &&
+	/^Status: wait cancelled after \d+s; still running, unaffected$/.test(lastLine(cancelledText)) &&
 		cancelledText.includes("cancel-me") &&
-		cancelledText.includes("Log: ") &&
-		cardsFor(cancelId).length === 1 &&
-		String(cancelCard?.content).split("\n").at(-1) === "Status: completed",
-	JSON.stringify({ id: cancelId, wait: cancelledText, cards: cardsFor(cancelId).length, card: cancelCard?.content }),
+		cancelReported &&
+		cardsFor(cancelCall.id).length === 1 &&
+		cancelReport?.display === true &&
+		cancelReport?.opts?.deliverAs === "steer",
+	JSON.stringify({ id: cancelCall.id, wait: cancelledText, reports: cardsFor(cancelCall.id).length, opts: cancelReport?.opts }),
 );
 
-// ── 5e. Escape on a foreground command kills it (built-in bash parity) ─────
+// ── 7d. A foreground task is not a background task yet ─────────────────────
+// Started without awaiting: while it is still the tool call's own command, nothing may
+// list it or wait on it. It moves at the deadline all the same, and the wait after that
+// hands the outcome over without a second wake (checked in 7).
+const foregroundCall = bash("exec sleep 2.5");
+await until(() => (calls.status.at(-1)?.[1] ?? "").includes("running"));
+const listWhileForeground = await task({ action: "list" });
+const movedCall = await foregroundCall;
+check(
+	"a foreground command is not listed as a background task; once it moves, it is",
+	listWhileForeground === "No running background tasks." &&
+		movedCall.id !== undefined &&
+		movedCall.elapsed < 2_000 &&
+		listed(await task({ action: "list" }), movedCall.id),
+	JSON.stringify({ during: listWhileForeground, id: movedCall.id, elapsed: movedCall.elapsed }),
+);
+check(
+	"the command that moved is the one the tool answered with, and its wait still reports once",
+	(await task({ action: "wait", taskId: movedCall.id })).includes(movedCall.id) &&
+		(await until(() => cardsFor(movedCall.id).length === 1)) &&
+		cardsFor(movedCall.id).length === 1 &&
+		cardsFor(movedCall.id)[0]?.opts?.triggerTurn === false &&
+		cardsFor(movedCall.id)[0]?.details?.backgroundJob?.toolCallId === movedCall.toolCallId,
+	JSON.stringify({ id: movedCall.id, reports: cardsFor(movedCall.id).length, job: cardsFor(movedCall.id)[0]?.details?.backgroundJob }),
+);
+
+// ── 8. A stop the group ignores: timeout with the force hint, then force ────
+// The shell dies on SIGTERM, its child does not (SIG_IGN survives exec), so the group
+// outlives the shell. A kill that answered "stopped" here would be lying: the tool must
+// wait for the group, give up at its timeout with the retry hint, and force must finish it.
+const stubbornShell = join(HOME, "stubborn-shell-pid");
+const stubbornChild = join(HOME, "stubborn-child-pid");
+const stubbornCall = await bash(
+	`echo $$ > ${stubbornShell}; ( trap '' TERM; exec sleep 30 ) & echo $! > ${stubbornChild}; wait`,
+);
+const stubbornShellPid = Number(readFileSync(stubbornShell, "utf-8").trim());
+const stubbornChildPid = Number(readFileSync(stubbornChild, "utf-8").trim());
+const stubbornTimedOut = await task({ action: "kill", taskId: stubbornCall.id });
+const stubbornStillListed = await task({ action: "list" });
+check(
+	"a stop the group ignores waits for the group, then times out with the force hint",
+	stubbornTimedOut ===
+		`Background task ${stubbornCall.id}: stop timed out; the task remains tracked; retry with force: true if needed. Log: ${TASK_ROOT}/${stubbornCall.id}.log` &&
+		// The shell is gone, its TERM-ignoring child is not: only the group explains the timeout.
+		!isAlivePid(stubbornShellPid) &&
+		isAlivePid(stubbornChildPid) &&
+		listed(stubbornStillListed, stubbornCall.id),
+	JSON.stringify({ text: stubbornTimedOut, shell: isAlivePid(stubbornShellPid), child: isAlivePid(stubbornChildPid), list: stubbornStillListed }),
+);
+const stubbornForced = await task({ action: "kill", taskId: stubbornCall.id, force: true });
+await until(() => cardsFor(stubbornCall.id).length === 1);
+const stubbornReport = cardsFor(stubbornCall.id)[0];
+check(
+	"force: true stops it, and the one report for it does not wake the agent",
+	stubbornForced === `Background task ${stubbornCall.id}: stopped. Log: ${TASK_ROOT}/${stubbornCall.id}.log` &&
+		!isAlivePid(stubbornChildPid) &&
+		!groupAlive(stubbornShellPid) &&
+		cardsFor(stubbornCall.id).length === 1 &&
+		stubbornReport?.display === true &&
+		stubbornReport?.opts?.triggerTurn === false &&
+		stubbornReport?.details?.backgroundJob?.status === "killed",
+	JSON.stringify({ text: stubbornForced, child: isAlivePid(stubbornChildPid), report: stubbornReport?.details?.backgroundJob }),
+);
+check(
+	"killing a task that already finished reports that instead of signalling a reused pid",
+	(await task({ action: "kill", taskId: waitedCall.id })) ===
+		`Background task ${waitedCall.id}: already finished. Log: ${TASK_ROOT}/${waitedCall.id}.log`,
+	await task({ action: "kill", taskId: waitedCall.id }),
+);
+
+// ── 9. /bg: the menu, the typed reason as a drawn steer, the shared viewer ──
+const victimCall = await bash("echo about-to-be-killed; exec sleep 30");
+await sleep(200);
+await commands.get("bg").handler(undefined, ctx);
+await until(() => cardsFor(victimCall.id).length === 1);
+const killReport = cardsFor(victimCall.id)[0];
+const killLines = String(killReport?.content ?? "").split("\n");
+// The line just above `Log: ` is the tail; the outcome is always the last line.
+const killLogIndex = killLines.findIndex((line) => line.startsWith("Log: "));
+check(
+	"a user kill from /bg delivers the typed reason with steer",
+	killReport !== undefined &&
+		killLines[0].includes(victimCall.id) &&
+		killLines.at(-1) === `Status: killed by user: ${KILL_REASON}` &&
+		killLogIndex > 0 &&
+		killLines[killLogIndex - 1] === "about-to-be-killed" &&
+		killReport.details?.reason === KILL_REASON &&
+		killReport.display === true &&
+		killReport.opts?.deliverAs === "steer" &&
+		killReport.opts?.triggerTurn === true &&
+		killReport.details?.backgroundJob?.toolCallId === victimCall.toolCallId,
+	JSON.stringify({ id: victimCall.id, lines: killLines, opts: killReport?.opts }),
+);
+const menuItems = selectCalls[0]?.items ?? [];
+check(
+	"the /bg menu shows each task with its id tail and its live status",
+	menuItems.some((item) => item.includes(victimCall.id.slice(-8)) && /· running \(\d+s\)/.test(item)) &&
+		menuItems.some((item) => item.includes(stubbornCall.id.slice(-8)) && /· killed$/.test(item)),
+	JSON.stringify(menuItems),
+);
+// The output view moved out of this extension: /bg must be calling the shared viewer, so
+// nothing here draws its own editor any more.
+const viewer = await import(pathToFileURL(join(HERE, "lib", "live-log.ts")).href).catch((error) => ({ error }));
+check(
+	"/bg's Show Output is the viewer from lib/live-log.ts",
+	typeof viewer?.showLiveLog === "function",
+	String(viewer?.error ?? typeof viewer?.showLiveLog),
+);
+
+// ── 10. Cards: outcome last, evidence, one head-and-tail excerpt ────────────
+// `sleep 2.5` keeps every one of these fixtures alive past the 400 ms deadline, so each
+// ends as a background job with a report — the only place a card is rendered from.
+const wide = (tag) =>
+	`sleep 2.5; echo HEAD-${tag}; for i in $(seq 1 4000); do echo "pad-$i-xxxxxxxxxxxxxxxxxxxxxxxx"; done; echo TAIL-${tag}`;
+const failedCall = await bash("sleep 2.5; echo boom; exit 3");
+const successCall = await bash("sleep 2.5; echo slow-enough-to-report");
+const failedWideCall = await bash(`${wide("FAIL")}; exit 3`);
+const okWideCall = await bash(wide("OK"));
+const coloredCall = await bash("sleep 2.5; printf '\\033[31mred\\033[0m done\\n'");
+for (const id of [failedCall.id, successCall.id, failedWideCall.id, okWideCall.id, coloredCall.id]) {
+	await until(() => cardsFor(id).length === 1, 10_000);
+}
+const successReport = cardsFor(successCall.id)[0];
+const successLines = String(successReport?.content ?? "").split("\n");
+check(
+	"a success card is description -> tail -> log -> outcome last",
+	successLines.length >= 4 &&
+		/^".*" \(.*, bg-[0-9a-f]{8}\)$/.test(successLines[0]) &&
+		String(successReport?.content).includes("slow-enough-to-report") &&
+		successLines.at(-2)?.startsWith("Log: ") === true &&
+		successLines.at(-1) === "Status: completed" &&
+		successReport?.display === true &&
+		successReport?.opts?.deliverAs === "steer",
+	JSON.stringify({ lines: successLines, opts: successReport?.opts }),
+);
+const failedReport = cardsFor(failedCall.id)[0];
+check(
+	"a failure card ends with the exit code",
+	failedCall.id !== undefined &&
+		String(failedReport?.content).includes("boom") &&
+		lastLine(String(failedReport?.content)) === "Status: failed (exit 3)" &&
+		failedReport?.details?.backgroundJob?.status === "failed" &&
+		failedReport?.details?.backgroundJob?.exitCode === 3,
+	JSON.stringify({ id: failedCall.id, card: failedReport?.content, job: failedReport?.details?.backgroundJob }),
+);
+check(
+	"a truncated failure excerpt keeps the first line and the last line, and names the omission",
+	failedWideCall.id !== undefined &&
+		String(cardsFor(failedWideCall.id)[0]?.content).includes("HEAD-FAIL") &&
+		String(cardsFor(failedWideCall.id)[0]?.content).includes("TAIL-FAIL") &&
+		String(cardsFor(failedWideCall.id)[0]?.content).includes("…(middle omitted)"),
+	JSON.stringify({ id: failedWideCall.id, card: String(cardsFor(failedWideCall.id)[0]?.content).slice(0, 300) }),
+);
+check(
+	"a success card gets the 1 KB head-and-tail excerpt, and drops the middle",
+	okWideCall.id !== undefined &&
+		String(cardsFor(okWideCall.id)[0]?.content).includes("HEAD-OK") &&
+		String(cardsFor(okWideCall.id)[0]?.content).includes("TAIL-OK") &&
+		String(cardsFor(okWideCall.id)[0]?.content).includes("…(middle omitted)") &&
+		!String(cardsFor(okWideCall.id)[0]?.content).includes("pad-2000-"),
+	JSON.stringify({ id: okWideCall.id, card: String(cardsFor(okWideCall.id)[0]?.content).slice(0, 300) }),
+);
+check(
+	"a card strips terminal escapes but keeps the text",
+	coloredCall.id !== undefined &&
+		!String(cardsFor(coloredCall.id)[0]?.content).includes("\u001b") &&
+		String(cardsFor(coloredCall.id)[0]?.content).includes("red done"),
+	JSON.stringify({ id: coloredCall.id, card: cardsFor(coloredCall.id)[0]?.content }),
+);
+check(
+	"an auto-backgrounded task ends in the same card shape as any other",
+	String(cardsFor(successCall.id)[0]?.details?.logPath ?? "").startsWith(TASK_ROOT) &&
+		successLines.at(-1) === "Status: completed",
+	JSON.stringify({ logPath: cardsFor(successCall.id)[0]?.details?.logPath }),
+);
+
+// ── 11. Snapshot (wait 0), a bounded wait, and the card that follows ───────
+const snapshotCall = await bash("echo started-work; sleep 3.5; echo finished-work");
+await sleep(200);
+const peekText = await task({ action: "wait", taskId: snapshotCall.id, seconds: 0 });
+check(
+	"wait 0 returns status, tail and log path, and leaves the task running",
+	snapshotCall.id !== undefined &&
+		peekText.includes("started-work") &&
+		peekText.includes("Log: ") &&
+		lastLine(peekText) === "Status: still running after 0s (not a failure; the task is unaffected)",
+	JSON.stringify({ id: snapshotCall.id, text: peekText }),
+);
+const boundedText = await task({ action: "wait", taskId: snapshotCall.id, seconds: 1 });
+const boundedReported = await until(() => cardsFor(snapshotCall.id).length === 1, 10_000);
+check(
+	"a wait that timed out does not swallow the completion card",
+	lastLine(boundedText) === "Status: still running after 1s (not a failure; the task is unaffected)" &&
+		boundedReported &&
+		cardsFor(snapshotCall.id).length === 1 &&
+		String(cardsFor(snapshotCall.id)[0]?.content).includes("finished-work") &&
+		lastLine(String(cardsFor(snapshotCall.id)[0]?.content)) === "Status: completed",
+	JSON.stringify({ id: snapshotCall.id, wait: boundedText, reports: cardsFor(snapshotCall.id).length, card: cardsFor(snapshotCall.id)[0]?.content }),
+);
+
+// ── 12. Foreground: Escape kills, a signal is named, a failure throws ───────
+// The abort arm only exists while the call is still foreground, so this escapes inside
+// the 400 ms window, as soon as the shell has written its pid.
 const fgPidFile = join(HOME, "foreground-pid");
 const fgController = new AbortController();
-const pendingForeground = run("bash", { command: `echo $$ > ${fgPidFile}; sleep 30` }, fgController.signal);
+const pendingForeground = bash(`echo $$ > ${fgPidFile}; sleep 30`, fgController.signal);
 const fgPid = (await until(() => {
 	try {
 		return readFileSync(fgPidFile, "utf-8").trim().length > 0;
@@ -461,9 +762,6 @@ const fgPid = (await until(() => {
 	? Number(readFileSync(fgPidFile, "utf-8").trim())
 	: 0;
 const fgWasAlive = fgPid > 0 && isAlivePid(fgPid);
-// Still inside the 2s quick-completion window, so the abort lands where the tool would
-// otherwise keep polling.
-await new Promise((resolve) => setTimeout(resolve, 1_200));
 fgController.abort();
 let fgError;
 try {
@@ -478,241 +776,126 @@ check(
 	JSON.stringify({ pid: fgPid, alive: isAlivePid(fgPid), error: String(fgError?.message).slice(0, 160) }),
 );
 
-// ── 6. A stopped task reports nothing ──────────────────────────────────────
-const doomed = await run("bash", { command: "sleep 30", run_in_background: true });
-const doomedId = idOf(doomed.content[0].text);
-// Past the 2s window, so only the deliberate stop can explain a missing card.
-await new Promise((resolve) => setTimeout(resolve, 2_500));
-const stopped = doomedId
-	? await run("background_task", { action: "kill", taskId: doomedId })
-	: { content: [{ text: "no task id was reported" }] };
-await new Promise((resolve) => setTimeout(resolve, 600));
+let signalError;
+try {
+	await bash("echo before-signal; kill -TERM $$");
+} catch (error) {
+	signalError = error;
+}
 check(
-	"a task stopped on purpose reports nothing",
-	/Stopped background task/.test(String(stopped.content[0].text)) && cardsFor(doomedId).length === 0,
-	JSON.stringify({ result: stopped.content[0].text, cards: cardsFor(doomedId).length }),
+	"a foreground command killed by a signal is reported by name, with its output",
+	/Command terminated by SIGTERM/.test(String(signalError?.message)) &&
+		String(signalError?.message).includes("before-signal"),
+	JSON.stringify({ error: String(signalError?.message).slice(0, 160) }),
 );
 
-// ── 6b. A user kill from /bg delivers the typed reason as steer ────────────
-const victim = await run("bash", { command: "echo about-to-be-killed; sleep 30", run_in_background: true });
-const victimId = idOf(victim.content[0].text);
-// Long enough for the runner to create output.log and print its first line: killing a
-// task in its first milliseconds would leave the card without a tail to assert on.
-await new Promise((resolve) => setTimeout(resolve, 600));
-await commands.get("bg").handler(undefined, ctx);
-await new Promise((resolve) => setTimeout(resolve, 400));
-const killNotice = calls.messages.find(
-	(m) => m.customType === "background-bash-completion" && /killed by user/.test(String(m.content)),
-);
-const killLines = String(killNotice?.content ?? "").split("\n");
-// The line just above `Log: ` is the tail; the outcome is always the last line.
-const killLogIndex = killLines.findIndex((line) => line.startsWith("Log: "));
+let exitError;
+try {
+	await bash("echo fine; exit 4");
+} catch (error) {
+	exitError = error;
+}
 check(
-	"a user kill from /bg delivers the typed reason with steer",
-	victimId !== undefined &&
-		killNotice !== undefined &&
-		String(killNotice.content).includes(victimId) &&
-		killLines.at(-1) === `Status: killed by user: ${KILL_REASON}` &&
-		String(killNotice.content).includes("Log: ") &&
-		// The line above the log path, not the command echoed in the first line — that
-		// one would pass even with no output at all.
-		killLogIndex > 0 &&
-		killLines[killLogIndex - 1] === "about-to-be-killed" &&
-		killNotice.details?.reason === KILL_REASON &&
-		killNotice.opts?.deliverAs === "steer" &&
-		killNotice.opts?.triggerTurn === true,
-	JSON.stringify({ id: victimId, lines: killLines, opts: killNotice?.opts }),
+	"a foreground command that exits non-zero throws its output",
+	String(exitError?.message) === "fine",
+	JSON.stringify({ error: String(exitError?.message) }),
 );
 
-check(
-	"the log of a task killed on purpose survives, so its card path stays valid",
-	killNotice !== undefined &&
-		existsSync(String(killNotice.content).split("Log: ")[1]?.split("\n")[0] ?? ""),
-	JSON.stringify({ path: String(killNotice?.content).split("Log: ")[1]?.split("\n")[0] }),
-);
-
-// ── 6c. Card shape: outcome last, tail and log path in between ─────────────
-const successLines = String(firstCard?.content ?? "").split("\n");
-check(
-	"a success card is description -> tail -> log -> outcome last",
-	successLines.length >= 4 &&
-		/^".*" \(.*, [0-9a-f]{16}\)$/.test(successLines[0]) &&
-		String(firstCard?.content).includes("slow-enough-to-report") &&
-		successLines.at(-2)?.startsWith("Log: ") === true &&
-		successLines.at(-1) === "Status: completed",
-	JSON.stringify({ lines: successLines }),
-);
-
-const failedTask = await run("bash", { command: "sleep 2.5; echo boom; exit 3", run_in_background: true });
-const failedId = idOf(failedTask.content[0].text);
-const failedCard = failedId ? (await until(() => cardsFor(failedId).length > 0), cardsFor(failedId)[0]) : undefined;
-check(
-	"a failure card ends with the exit code and keeps the larger failure budget",
-	failedId !== undefined &&
-		String(failedCard?.content).includes("boom") &&
-		String(failedCard?.content).split("\n").at(-1) === "Status: failed (exit 3)",
-	JSON.stringify({ id: failedId, card: failedCard?.content }),
-);
-
-// ── 6c-bis. Excerpt shape: head and tail, middle named, size bounded ───────
-// Far more output than any tier's budget, with a marker at each end so a head-only
-// or tail-only excerpt fails the check.
-const wide = (tag) =>
-	`sleep 2.5; echo HEAD-${tag}; for i in $(seq 1 4000); do echo "pad-$i-xxxxxxxxxxxxxxxxxxxxxxxx"; done; echo TAIL-${tag}`;
-
-const failedWide = await run("bash", { command: `${wide("FAIL")}; exit 3`, run_in_background: true });
-const failedWideId = idOf(failedWide.content[0].text);
-const failedWideCard = failedWideId
-	? (await until(() => cardsFor(failedWideId).length > 0), cardsFor(failedWideId)[0])
-	: undefined;
-check(
-	"a truncated failure excerpt keeps the first line and the last line, and names the omission",
-	failedWideId !== undefined &&
-		String(failedWideCard?.content).includes("HEAD-FAIL") &&
-		String(failedWideCard?.content).includes("TAIL-FAIL") &&
-		String(failedWideCard?.content).includes("…(middle omitted)"),
-	JSON.stringify({ id: failedWideId, card: String(failedWideCard?.content).slice(0, 300) }),
-);
-
-const okWide = await run("bash", { command: wide("OK"), run_in_background: true });
-const okWideId = idOf(okWide.content[0].text);
-const okWideCard = okWideId ? (await until(() => cardsFor(okWideId).length > 0), cardsFor(okWideId)[0]) : undefined;
-check(
-	"a success card gets the 1 KB head-and-tail excerpt, and drops the middle",
-	okWideId !== undefined &&
-		String(okWideCard?.content).includes("HEAD-OK") &&
-		String(okWideCard?.content).includes("TAIL-OK") &&
-		String(okWideCard?.content).includes("…(middle omitted)") &&
-		!String(okWideCard?.content).includes("pad-2000-"),
-	JSON.stringify({ id: okWideId, card: String(okWideCard?.content).slice(0, 300) }),
-);
-
-// ── 6d. Sanitized output: escapes never reach the model ────────────────────
-const colored = await run("bash", { command: "sleep 2.5; printf '\\033[31mred\\033[0m done\\n'", run_in_background: true });
-const colorId = idOf(colored.content[0].text);
-const colorCard = colorId ? (await until(() => cardsFor(colorId).length > 0), cardsFor(colorId)[0]) : undefined;
-check(
-	"a card strips terminal escapes but keeps the text",
-	colorId !== undefined &&
-		!String(colorCard?.content).includes("\u001b") &&
-		String(colorCard?.content).includes("red done"),
-	JSON.stringify({ id: colorId, card: colorCard?.content }),
-);
-
-// ── 6e. Auto-background card: what it printed, and the three ways out ──────
-const autoBg = await run("bash", { command: "echo warming up; sleep 30" });
-const autoBgText = String(autoBg.content[0].text);
-check(
-	"the auto-background card holds the tail and the three ways out",
-	/auto-backgrounded after 400s|auto-backgrounded after \d+s/.test(autoBgText) &&
-		autoBgText.includes("warming up") &&
-		autoBgText.includes("background_task wait") &&
-		autoBgText.includes("background_task kill") &&
-		autoBgText.includes("full log: "),
-	JSON.stringify({ text: autoBgText }),
-);
-const autoBgId = autoBgText.match(/\(([0-9a-f]{16}|bg-[0-9a-f]{8})\)/)?.[1];
-if (autoBgId) await run("background_task", { action: "kill", taskId: autoBgId }).catch(() => {});
-
-// ── 6f. `output` is gone; unknown actions fail loudly ─────────────────────
+// ── 13. `output` is gone; unknown actions fail loudly ──────────────────────
 let outputGone = false;
 try {
-	await run("background_task", { action: "output", taskId: firstId });
+	await task({ action: "output", taskId: waitedCall.id });
 } catch (error) {
 	outputGone = /Unsupported action/.test(String(error?.message));
 }
+const taskTool = tools.get("background_task");
 check(
 	"the output action is gone and an unknown action fails loudly",
 	outputGone &&
-		(tools.get("background_task").promptGuidelines ?? []).length === 0 &&
-		!/read output/.test(String(tools.get("background_task").description)),
-	JSON.stringify({ outputGone, guidelines: tools.get("background_task").promptGuidelines, description: tools.get("background_task").description }),
+		(taskTool.promptGuidelines ?? []).length === 0 &&
+		!/read output/.test(String(taskTool.description)) &&
+		/force|stop/i.test(String(taskTool.parameters.properties.force?.description)),
+	JSON.stringify({ outputGone, guidelines: taskTool.promptGuidelines, force: taskTool.parameters.properties.force }),
 );
 
-// ── 6g. Both entries end in the same terminal card ────────────────────────
-// Must outlive the hardcoded 2s quick-completion window, or the foreground path answers
-// directly and no task (and so no completion card) ever exists.
-const autoDone = await run("bash", { command: "echo bg-start; sleep 2.6; echo bg-done" });
-const autoDoneId = idOf(String(autoDone.content[0].text));
-const autoDoneCard = autoDoneId
-	? (await until(() => cardsFor(autoDoneId).length === 1, 8_000), cardsFor(autoDoneId)[0])
-	: undefined;
-const autoLines = String(autoDoneCard?.content ?? "").split("\n");
-const autoLogIndex = autoLines.findIndex((line) => line.startsWith("Log: "));
-const autoLogPath = autoLines[autoLogIndex]?.slice("Log: ".length) ?? "";
-check(
-	"an auto-backgrounded task ends in the same card shape as an explicit one",
-	autoDoneId !== undefined &&
-		autoLines.at(-1) === "Status: completed" &&
-		autoLogIndex > 0 &&
-		autoLines[autoLogIndex - 1] === "bg-done" &&
-		// Same contract, same place on disk: the session directory, keyed by task id.
-		autoLogPath.startsWith(TASK_ROOT) &&
-		String(firstCard?.content ?? "").split("Log: ")[1]?.split("\n")[0].startsWith(TASK_ROOT) === true,
-	JSON.stringify({ id: autoDoneId, lines: autoLines, explicit: successLines.at(-2) }),
-);
-
-// ── 7. A killed auto-backgrounded task reports nothing ─────────────────────
-const backgrounded = await run("bash", { command: "sleep 30" });
-const autoId = idOf(backgrounded.content[0].text);
-const autoStopped = autoId ? await run("background_task", { action: "kill", taskId: autoId }) : undefined;
-await new Promise((resolve) => setTimeout(resolve, 1_200));
-check(
-	"a killed auto-backgrounded task reports nothing",
-	autoId !== undefined &&
-		/auto-backgrounded/.test(String(backgrounded.content[0].text)) &&
-		String(backgrounded.content[0].text).includes("full log: ") &&
-		/Stopped background task/.test(String(autoStopped?.content[0].text)) &&
-		cardsFor(autoId).length === 0,
-	JSON.stringify({ id: autoId, killed: autoStopped?.content[0].text, cards: cardsFor(autoId).length }),
-);
-
-// ── 8c. Drain: kill whatever is still running, then the widget must clear ──
-const stillRunning = await run("background_task", { action: "list" });
-const leftovers = String(stillRunning.content[0].text).match(/[0-9a-f]{16}|bg-[0-9a-f]{8}/g) ?? [];
-for (const id of leftovers) await run("background_task", { action: "kill", taskId: id }).catch(() => {});
-
-// ── 8. The widget clears once nothing is running ───────────────────────────
-const cleared = await until(() => lastStatus() === undefined, 6_000);
+// ── 14. Drain: kill whatever is still running, then the widget must clear ──
+const leftovers = (await task({ action: "list" })).match(/bg-[0-9a-f]{8}/g) ?? [];
+for (const id of leftovers) await task({ action: "kill", taskId: id }).catch(() => {});
+const cleared = await until(() => lastStatus() === undefined, 8_000);
 check(
 	"the widget and status line clear when nothing is running",
 	cleared,
 	JSON.stringify(calls.status.slice(-4)),
 );
 
-// ── 8b. Every notice rides into the run: never a follow-up ─────────────────
+// ── 14b. One report per job, naming the exact tool call that started it ────
+await until(() => [...jobs.keys()].every((id) => cardsFor(id).length >= 1), 8_000);
+const perJob = [...jobs.entries()].map(([id, toolCallId]) => ({ id, toolCallId, reports: cardsFor(id) }));
 check(
-	"every notice uses steer, never a follow-up that can be dropped",
-	calls.messages.length > 0 && calls.messages.every((m) => m.opts?.deliverAs === "steer"),
-	JSON.stringify(calls.messages.map((m) => m.opts)),
+	"every backgrounded job reports exactly once, carrying its job id and origin toolCallId",
+	perJob.length >= 8 &&
+		perJob.every(
+			({ id, toolCallId, reports }) =>
+				reports.length === 1 &&
+				reports[0].details.backgroundJob?.id === id &&
+				reports[0].details.backgroundJob?.toolCallId === toolCallId &&
+				reports[0].details.taskId === id,
+		),
+	JSON.stringify(perJob.map(({ id, toolCallId, reports }) => [id, toolCallId, reports.length, reports[0]?.details?.backgroundJob?.toolCallId])),
 );
 
-// ── 8d. Shutdown kills what this session started, both kinds alike ─────────
-// Both tasks write their own pid, so the check does not depend on how the shell
-// rewrites its command line (a trailing `# marker` comment gets stripped by exec).
-const pidFile = join(HOME, "shutdown-pids");
-const pidCommand = `echo $$ >> ${pidFile}; sleep 30`;
-await run("bash", { command: pidCommand, run_in_background: true });
-await run("bash", { command: pidCommand });
-const pids = await until(() => {
-	try {
-		return readFileSync(pidFile, "utf-8").trim().split("\n").filter(Boolean).length >= 2;
-	} catch {
-		return false;
-	}
-}, 3_000)
-	? readFileSync(pidFile, "utf-8").trim().split("\n").filter(Boolean).map(Number)
-	: [];
-const bothAlive = pids.length === 2 && pids.every(isAlivePid);
+// ── 14c. Reports are visible to Tidy, independent of waking the model ──────
+check(
+	"each report can render, but only an unclaimed outcome uses steer and wakes the model",
+	calls.messages.every((m) => m.display === true) &&
+		calls.messages.every(
+			(m) => (m.opts?.deliverAs === "steer" && m.opts?.triggerTurn === true) ||
+				(m.opts?.deliverAs === undefined && m.opts?.triggerTurn === false),
+		) &&
+		calls.messages.some((m) => m.opts?.triggerTurn === true) &&
+		calls.messages.some((m) => m.opts?.triggerTurn === false),
+	JSON.stringify(calls.messages.map((m) => [m.display, m.opts])),
+);
+
+// ── 15. Shutdown awaits the group and records the outcome quietly ──────────
+// Both kinds of live task are backgrounded in this build, so both go through the stop path
+// that waits for the group. Each writes its own pid, so the check does not depend on how
+// the shell rewrites its command line.
+const shutdownPids = join(HOME, "shutdown-pids");
+const shutdownCalls = [];
+for (const name of ["a", "b"]) {
+	shutdownCalls.push(await bash(`echo $$ >> ${shutdownPids}; exec sleep 30`));
+}
+const shutdownPidList = readFileSync(shutdownPids, "utf-8").trim().split("\n").filter(Boolean).map(Number);
+const bothAlive = shutdownPidList.length === 2 && shutdownPidList.every(isAlivePid);
+const beforeShutdown = calls.messages.length;
+const shutdownStarted = Date.now();
 await handlers.get("session_shutdown")();
-await new Promise((resolve) => setTimeout(resolve, 1_000));
+const shutdownMs = Date.now() - shutdownStarted;
 check(
-	"shutdown kills every task of this session, explicit and auto-backgrounded alike",
-	bothAlive && pids.every((pid) => !isAlivePid(pid)),
-	JSON.stringify({ pids, bothAlive, alive: pids.map(isAlivePid) }),
+	"shutdown kills every task of this session and waits for the group",
+	bothAlive &&
+		shutdownPidList.every((pid) => !isAlivePid(pid)) &&
+		shutdownPidList.every((pid) => !groupAlive(pid)) &&
+		shutdownMs < 5_000,
+	JSON.stringify({ pids: shutdownPidList, bothAlive, alive: shutdownPidList.map(isAlivePid), shutdownMs }),
+);
+const shutdownReports = calls.messages.slice(beforeShutdown);
+check(
+	"reports sent during shutdown can be replayed by Tidy without waking the agent",
+	shutdownReports.length === 2 &&
+		shutdownReports.every(
+			(m) =>
+				m.display === true &&
+				m.opts?.triggerTurn === false &&
+				m.opts?.deliverAs === undefined &&
+				m.details?.backgroundJob?.status === "killed" &&
+				shutdownCalls.some((call) => call.id === m.details?.backgroundJob?.id),
+		),
+	JSON.stringify(shutdownReports.map((m) => [m.display, m.opts, m.details?.backgroundJob])),
 );
 
-// ── 10. The completion notice as a card, not raw text ───────────────────────
+// ── 16. The completion notice as a card, not raw text ──────────────────────
 // pi hands a custom renderer's component straight to the transcript and wraps it in
 // nothing, which is where "it looks like a message typed into my conversation" came from.
 // Render the component here and assert on the lines it produces.
@@ -806,19 +989,23 @@ check(
 );
 const notice = cards().find((m) => m.details?.status === "completed" && m.details?.logPath);
 check(
-	"the completion notice carries what the card needs (status, command, log, tail)",
+	"the completion notice carries what the card needs (status, command, log, tail, job)",
 	Boolean(notice) &&
 		typeof notice.details.command === "string" &&
 		typeof notice.details.durationMs === "number" &&
 		typeof notice.details.tail === "string" &&
-		notice.details.tail.length > 0,
+		notice.details.tail.length > 0 &&
+		typeof notice.details.backgroundJob?.endTime === "number",
 	JSON.stringify(notice?.details ?? null).slice(0, 300),
 );
 
-// ── 9. Cleanup ─────────────────────────────────────────────────────────────
-rmSync(TASK_ROOT, { recursive: true, force: true });
+const { liveLogChecks } = await import("./test/live-log.mjs");
+await liveLogChecks(check);
+
+// ── 17. Cleanup ─────────────────────────────────────────────────────────────
 // Every log lives under TASK_ROOT, so this one rmSync is the whole cleanup: no shared
 // directory is touched, unlike the version that used to wipe /tmp/pi-bg for every session.
+rmSync(TASK_ROOT, { recursive: true, force: true });
 rmSync(HOME, { recursive: true, force: true });
 
 const failed = checks.filter(([, ok]) => !ok);

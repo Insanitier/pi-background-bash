@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { openSync, closeSync, fstatSync, readSync, unlinkSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -10,11 +10,11 @@ import {
   keyHint,
   truncateToVisualLines,
   type ExtensionAPI,
-  type ExtensionContext,
   type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { showLiveLog } from "../lib/live-log.ts";
 
 // ── Constants ──────────────────────────────────────────────────────────────
 const ROOT_DIR = join(tmpdir(), "pi-background-bash");
@@ -34,6 +34,8 @@ const WAIT_MAX_SECONDS = 60;
 // Overridable so the verify script can exercise the auto-background path.
 const AUTO_BG_TIMEOUT_MS = Number(process.env.BACKGROUND_BASH_AUTO_BG_MS ?? 120_000);
 const QUICK_COMPLETION_MS = 2_000;
+const STOP_TIMEOUT_MS = 3_000;
+const FORCE_STOP_TIMEOUT_MS = 750;
 // The foreground return is the only view of a command that finished — its log is deleted
 // right after — so this tier is not a pointer and must not be sized like one. 4 KB is the
 // knee of the coverage curve: 91% of real command output fits whole, against 60% at 1 KB.
@@ -47,18 +49,24 @@ const PREVIEW_CHARS = 40;
 const SHIM_DIR = join(ROOT_DIR, "shims");
 
 // ── Types ──────────────────────────────────────────────────────────────────
+type ExitOutcome = { code: number | null; signal?: NodeJS.Signals };
+type StopRequest = { force: boolean; user: boolean; reason?: string };
+type JobStatus = "done" | "failed" | "killed";
 type Task = {
   id: string;
+  toolCallId: string;
   command: string;
   pid: number;
   startedAt: number;
-  cwd: string;
-  exitCode?: number;
-  proc: ChildProcess;
   logPath: string;
-  exit: Promise<number | null>;
-  done?: boolean; // marked when completed
-  cancelled?: boolean; // stopped on purpose: it must not also report completion
+  backgrounded?: boolean;
+  done?: boolean;
+  outcome?: ExitOutcome;
+  status?: JobStatus;
+  endTime?: number;
+  stop?: StopRequest;
+  stopWatcher?: NodeJS.Timeout;
+  waiters: Map<() => void, boolean>; // true when this waiter delivers the result to the model
 };
 
 /** One directory per session, holding one log file per task. Keyed by session so two Pi
@@ -71,12 +79,12 @@ const logDir = (sessionId: string): string =>
 function spawnWithFileOutput(command: string, cwd: string, logPath: string): {
   proc: ChildProcess;
   pid: number;
-  exit: Promise<number | null>;
+  exit: Promise<ExitOutcome>;
 } {
   mkdirSync(dirname(logPath), { recursive: true });
   const fd = openSync(logPath, "w");
-  // The single spawn exit, so the shims cover the foreground and the explicit background
-  // path alike. The card still shows the command the model asked for, not this prefix.
+  // The single spawn path, whether the command finishes up front or moves to the background.
+  // The card still shows the command the model asked for, not this prefix.
   const shellCommand = `export PATH=${JSON.stringify(SHIM_DIR)}:"$PATH"\n${command}`;
   let proc: ChildProcess;
   try {
@@ -90,15 +98,14 @@ function spawnWithFileOutput(command: string, cwd: string, logPath: string): {
     closeSync(fd);
   }
 
+  const exit = new Promise<ExitOutcome>((resolve) => {
+    proc.once("close", (code, signal) => resolve({ code, signal: signal ?? undefined }));
+    proc.once("error", () => resolve({ code: 1 }));
+  });
   if (!proc.pid) {
     try { unlinkSync(logPath); } catch { /* ok */ }
     throw new Error("Failed to spawn process");
   }
-
-  const exit = new Promise<number | null>((resolve) => {
-    proc.on("close", (code) => resolve(code));
-    proc.on("error", () => resolve(1));
-  });
 
   return { proc, pid: proc.pid, exit };
 }
@@ -114,6 +121,34 @@ function killTree(pid: number): void {
 }
 
 /** What a killed foreground command reports: the tail it managed to print, then where the rest is. */
+function groupExists(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return errnoOf(error) !== "ESRCH";
+  }
+}
+
+function waitForTask(task: Task, ms: number, signal?: AbortSignal, deliversResult = true): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (task.done) return Promise.resolve(true);
+  if (ms <= 0) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const settle = (done: boolean) => {
+      task.waiters.delete(onEnd);
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(done);
+    };
+    const onEnd = () => settle(true);
+    const onAbort = () => settle(false);
+    const timer = setTimeout(onAbort, ms);
+    task.waiters.set(onEnd, deliversResult);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function abortMessage(tail: string, logPath: string): string {
   return ["Command aborted.", tail.trim(), `Log: ${logPath}`].filter(Boolean).join("\n");
 }
@@ -306,7 +341,7 @@ function sanitize(text: string): string {
     }
     if (code === 0x0a || code === 0x09) out += text[i];
     else if (code === 0x0d) out += "\n";
-    else if (code >= 0x20 && code !== 0x7f) out += text[i];
+    else if (code >= 0x20 && (code < 0x7f || code > 0x9f)) out += text[i];
   }
   return out;
 }
@@ -380,6 +415,7 @@ function taskCard(task: Task, opts: { tail?: string; logPath?: string; status: s
 function runningHints(id: string): string {
   return [
     `Depends on this result? → background_task wait ${id} [seconds] — status, tail, log path; the task keeps running`,
+    "Otherwise, continue independent work or end the turn; completion is reported automatically.",
     `Need a progress check? → background_task wait ${id} 0, or read the log path above`,
     `Decided it is wrong or unwanted? → background_task kill ${id}`,
   ].join("\n");
@@ -396,16 +432,6 @@ function backgroundCard(task: Task, logPath: string): string {
   ].join("\n");
 }
 
-/** A task started in the background on purpose: nothing has been printed yet. */
-function startCard(task: Task, logPath: string): string {
-  return [
-    `▶ "${shortCommand(task.command)}" (${task.id}) — running in the background; full log: ${logPath}`,
-    runningHints(task.id),
-  ].join("\n");
-}
-
-
-
 // ── Status bar ──────────────────────────────────────────────────────────────
 let sidebarLastKey: string | undefined;
 let sidebarTicker: NodeJS.Timeout | undefined;
@@ -416,8 +442,8 @@ function renderSidebar(tasks: Map<string, Task>, ui: ExtensionUIContext): void {
   let failCount = 0;
   for (const task of tasks.values()) {
     if (task.done) {
-      if (task.exitCode !== undefined && task.exitCode !== 0) failCount++;
-      else doneCount++;
+      if (task.status === "failed") failCount++;
+      else if (task.status === "done") doneCount++;
     } else {
       running.push(task);
     }
@@ -488,6 +514,14 @@ interface CompletionCardDetails {
   durationMs?: number;
   logPath?: string;
   tail?: string;
+  backgroundJob?: {
+    toolCallId: string;
+    id: string;
+    status: JobStatus;
+    exitCode: number | null;
+    signal?: NodeJS.Signals;
+    endTime: number;
+  };
 }
 
 /** Visual lines a collapsed card shows, the same count the built-in bash card uses. */
@@ -513,7 +547,9 @@ export default function (pi: ExtensionAPI) {
       const card = new Box(pad, 1, (line) => theme.bg(frameBg, line));
       // No details: an entry from before this card existed. Render its text as it was.
       if (!d?.status) {
-        card.addChild(new Text(message.content, 0, 0));
+        const text = typeof message.content === "string" ? message.content
+          : message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+        card.addChild(new Text(text, 0, 0));
         return card;
       }
 
@@ -562,60 +598,92 @@ export default function (pi: ExtensionAPI) {
   );
 
   const tasks = new Map<string, Task>();
+  let shuttingDown = false;
   let sessionStale = false;
-  // Tasks with a `background_task wait` in flight: that waiter hands the same outcome
-  // to the model itself, so a completion card for it would only repeat it.
-  const waitInFlight = new Set<string>();
 
-  // ── Direct task completion ───────────────────────────────────────────────
-  const completeDirectTask = (task: Task, code: number | null, ui: ExtensionUIContext): void => {
-    const logPath = task.logPath;
-    task.exitCode = code ?? 1;
-    task.done = true;
+  const finalStatus = (task: Task): string => {
+    if (task.status === "done") return "completed";
+    if (task.stop?.user) return task.stop.reason ? `killed by user: ${task.stop.reason}` : "killed by user";
+    if (task.stop) return "killed";
+    return task.outcome?.signal ? `killed (${task.outcome.signal})` : `failed (exit ${task.outcome?.code ?? "?"})`;
+  };
 
-    if (sessionStale) return;
-    // Stopped on purpose, or already handed to a waiter: no completion card.
-    if (task.cancelled || waitInFlight.has(task.id)) {
-      renderSidebar(tasks, ui);
+  const completeTask = (task: Task, outcome: ExitOutcome, ui: ExtensionUIContext): void => {
+    if (sessionStale || task.done) return;
+    // The shell can close before its children. For requested stops, keep tracking
+    // the group until it is gone, including after a kill tool has timed out.
+    if (task.stop && groupExists(task.pid)) {
+      if (!task.stopWatcher) {
+        task.stopWatcher = setInterval(() => completeTask(task, outcome, ui), 100);
+        task.stopWatcher.unref();
+      }
       return;
     }
-    const exitCode = code ?? 1;
-    const failed = exitCode !== 0;
-    const status = failed ? `failed (exit ${exitCode})` : "completed";
+    if (task.stopWatcher) clearInterval(task.stopWatcher);
+    task.stopWatcher = undefined;
+    task.done = true;
+    task.outcome = outcome;
+    task.endTime = Date.now();
+    task.status = task.stop || outcome.signal ? "killed" : outcome.code === 0 ? "done" : "failed";
+    const deliveredByWait = [...task.waiters.values()].includes(true);
+    for (const settle of task.waiters.keys()) settle();
+
+    const status = finalStatus(task);
+    const logPath = task.logPath;
+    const failed = task.status === "failed";
     const tail = excerptLines(logPath, failed ? MAX_OUTPUT_LINES : CARD_EXCERPT_LINES,
       failed ? MAX_OUTPUT_BYTES : CARD_EXCERPT_CHARS);
-    // One duration for both the text and the card, so they cannot disagree.
-    const shown = Date.now() - task.startedAt;
+    const shown = task.endTime - task.startedAt;
     const details: CompletionCardDetails = {
       taskId: task.id,
       status,
-      exitCode,
+      exitCode: outcome.code ?? undefined,
+      reason: task.stop?.reason,
       command: task.command,
       durationMs: shown,
       logPath,
       tail,
-    };
-    pi.sendMessage(
-      {
-        customType: "background-bash-completion",
-        content: taskCard(task, { tail, logPath, status, duration: shown }),
-        details,
-        display: true,
+      backgroundJob: {
+        toolCallId: task.toolCallId, id: task.id, status: task.status,
+        exitCode: outcome.code, signal: outcome.signal, endTime: task.endTime,
       },
-      { deliverAs: "steer", triggerTurn: true },
-    );
-    renderSidebar(tasks, ui);
+    };
+    // Always renderable: idle custom messages on Pi 1.7 can reach Tidy first
+    // during rendering, not through its message_start hook. Tidy then folds the
+    // report under the job. Visibility and starting another model turn are separate.
+    const wake = !shuttingDown && !deliveredByWait && (!task.stop || task.stop.user);
+    pi.sendMessage({
+      customType: "background-bash-completion",
+      content: taskCard(task, { tail, logPath, status, duration: shown }),
+      details,
+      display: true,
+    }, wake ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
+    if (!shuttingDown) renderSidebar(tasks, ui);
+  };
+
+  const stopTask = async (task: Task, request: StopRequest, signal?: AbortSignal): Promise<boolean> => {
+    if (task.done) return true;
+    if (signal?.aborted) return false;
+    try {
+      process.kill(-task.pid, request.force ? "SIGKILL" : "SIGTERM");
+      if (!task.stop?.user || request.user) task.stop = request;
+    } catch (error) {
+      if (errnoOf(error) !== "ESRCH") throw error;
+      // No signal was delivered; let the already-exiting shell report its real outcome.
+    }
+    return waitForTask(task, request.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS, signal, false);
   };
 
   // ── Foreground execution with auto-background ────────────────────────────
   const runForeground = async (
+    toolCallId: string,
     command: string,
     ui: ExtensionUIContext,
     cwd: string,
     logDirPath: string,
     signal: AbortSignal | undefined,
     onUpdate?: (update: { content: { type: "text"; text: string }[]; details: undefined }) => void,
-  ): Promise<{ content: { type: "text"; text: string }[]; details?: undefined }> => {
+  ) => {
     if (signal?.aborted) throw new Error("Command aborted.");
 
     const id = `bg-${randomBytes(4).toString("hex")}`;
@@ -623,12 +691,11 @@ export default function (pi: ExtensionAPI) {
 
     const { proc, pid, exit } = spawnWithFileOutput(command, cwd, logPath);
 
-    const task: Task = { id, command, pid, startedAt: Date.now(), cwd, proc, logPath, exit };
+    const task: Task = { id, toolCallId, command, pid, startedAt: Date.now(), logPath, waiters: new Map() };
     tasks.set(id, task);
     renderSidebar(tasks, ui);
 
-    // Escape during a foreground command kills it, like the built-in bash tool. Both races
-    // below carry the same arm, so either window aborts through this one path.
+    // Escape during a foreground command still kills it, rather than backgrounding it.
     let stopListening = (): void => { /* no signal, nothing to remove */ };
     const aborted = new Promise<{ source: "abort" }>((resolve) => {
       if (!signal) return; // an arm that never settles
@@ -642,105 +709,57 @@ export default function (pi: ExtensionAPI) {
         stopListening = () => signal.removeEventListener("abort", onAbort);
       }
     });
-    const finishAborted = (): never => {
-      stopListening();
-      tasks.delete(id);
-      renderSidebar(tasks, ui);
-      throw new Error(
-        abortMessage(excerptLines(logPath, FOREGROUND_EXCERPT_LINES, FOREGROUND_EXCERPT_BYTES), logPath),
-      );
-    };
-
-    // Quick completion window (2s)
-    const quickResult = await Promise.race([
-      exit.then((code) => ({ source: "exit" as const, code })),
-      aborted,
-      new Promise<{ source: "timeout" }>((r) => {
-        const t = setTimeout(() => r({ source: "timeout" }), QUICK_COMPLETION_MS);
-        t.unref();
-      }),
-    ]);
-
-    if (quickResult.source === "abort") finishAborted();
-
-    if (quickResult.source === "exit") {
-      stopListening();
-      tasks.delete(id);
-      renderSidebar(tasks, ui);
-      const output = excerptLines(logPath, FOREGROUND_EXCERPT_LINES, FOREGROUND_EXCERPT_BYTES);
-      try { unlinkSync(logPath); } catch { /* ok */ }
-      if (quickResult.code !== 0 && quickResult.code !== null) {
-        throw new Error(output || `Command exited with code ${quickResult.code}`);
-      }
-      return { content: [{ type: "text", text: output || "(no output)" }], details: undefined };
-    }
-
-    // Still running — poll progress
+    // Keep the UI quiet for quick commands. The background deadline starts at
+    // spawn, independent of the grace period before streaming updates.
     let pollTimer: NodeJS.Timeout | undefined;
-    let lastPollSize = 0;
-    const startPolling = () => {
-      pollTimer = setInterval(() => {
-        try {
-          const fd = openSync(logPath, "r");
-          const { size } = fstatSync(fd);
-          closeSync(fd);
-          if (size === lastPollSize) return;
-          lastPollSize = size;
-          const tail = excerptLines(logPath, FOREGROUND_EXCERPT_LINES, FOREGROUND_EXCERPT_BYTES);
-          onUpdate?.({ content: [{ type: "text", text: tail }], details: undefined });
-        } catch { /* file not ready */ }
-      }, 1000);
-      pollTimer.unref();
+    let lastOutput = "";
+    const update = () => {
+      const tail = excerptLines(logPath, FOREGROUND_EXCERPT_LINES, FOREGROUND_EXCERPT_BYTES);
+      if (!tail || tail === lastOutput) return;
+      lastOutput = tail;
+      onUpdate?.({ content: [{ type: "text", text: tail }], details: undefined });
     };
-    startPolling();
+    const progressDelay = onUpdate && setTimeout(() => {
+      update();
+      pollTimer = setInterval(update, 1000);
+    }, QUICK_COMPLETION_MS);
+    let backgroundTimer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<{ source: "timeout" }>((resolve) => {
+      backgroundTimer = setTimeout(() => resolve({ source: "timeout" }), AUTO_BG_TIMEOUT_MS);
+    });
+    const result = await Promise.race([exit.then((outcome) => ({ source: "exit" as const, outcome })), aborted, deadline]);
+    stopListening();
+    clearTimeout(backgroundTimer);
+    clearTimeout(progressDelay);
+    clearInterval(pollTimer);
 
-    // Race: completion vs auto-background timeout
-    const raceResult = await Promise.race([
-      exit.then((code) => ({ source: "exit" as const, code })),
-      aborted,
-      new Promise<{ source: "timeout" }>((r) => {
-        const t = setTimeout(() => r({ source: "timeout" }), AUTO_BG_TIMEOUT_MS);
-        t.unref();
-      }),
-    ]);
-
-    if (pollTimer) clearInterval(pollTimer);
-
-    if (raceResult.source === "abort") finishAborted();
-
-    if (raceResult.source === "exit") {
-      stopListening();
+    if (result.source !== "timeout") {
       tasks.delete(id);
-      renderSidebar(tasks, ui);
+      if (!shuttingDown) renderSidebar(tasks, ui);
       const output = excerptLines(logPath, FOREGROUND_EXCERPT_LINES, FOREGROUND_EXCERPT_BYTES);
-      try { unlinkSync(logPath); } catch { /* ok */ }
-      if (raceResult.code !== 0 && raceResult.code !== null) {
-        throw new Error(output || `Command exited with code ${raceResult.code}`);
+      if (result.source === "abort") throw new Error(abortMessage(output, logPath));
+      try { unlinkSync(logPath); } catch { /* best-effort */ }
+      if (result.outcome.signal) {
+        throw new Error([`Command terminated by ${result.outcome.signal}`, output].filter(Boolean).join("\n"));
       }
-      return { content: [{ type: "text", text: output || "(no output)" }], details: undefined };
+      if (result.outcome.code !== 0) throw new Error(output || `Command exited with code ${result.outcome.code ?? "?"}`);
+      return { content: [{ type: "text" as const, text: output || "(no output)" }], details: undefined };
     }
 
-    // Auto-background: detach process, notify on completion
-    stopListening();
+    // Keep the same PID and log; only the wait on the tool call ends here.
+    task.backgrounded = true;
     proc.unref();
-    exit.then((code) => completeDirectTask(task, code, ui));
-
+    void exit.then((outcome) => completeTask(task, outcome, ui));
     return {
-      content: [{ type: "text", text: backgroundCard(task, logPath) }],
-      details: undefined,
+      content: [{ type: "text" as const, text: backgroundCard(task, logPath) }],
+      details: { backgroundJobs: [{ id, name: shortCommand(command), startTime: task.startedAt, command, cwd }] },
     };
   };
 
   // ── Schema ───────────────────────────────────────────────────────────────
   const bashParamSchema = Type.Object({
     command: Type.String({ description: "Bash command to execute" }),
-    run_in_background: Type.Optional(Type.Boolean({
-      description: "Start in background immediately (fire-and-forget)",
-    })),
-    description: Type.Optional(Type.String({
-      description: "Optional human-readable label for the task",
-    })),
-  });
+  }, { additionalProperties: false });
 
   const taskSchema = Type.Object({
     action: StringEnum(["list", "kill", "wait"] as const),
@@ -748,6 +767,7 @@ export default function (pi: ExtensionAPI) {
     seconds: Type.Optional(Type.Number({
       description: "wait only: how long to block before returning a snapshot (default 30, max 60, 0 = look now)",
     })),
+    force: Type.Optional(Type.Boolean({ description: "kill only: force-stop a task that did not exit after a normal stop" })),
   });
 
   // ── Register tools ───────────────────────────────────────────────────────
@@ -760,46 +780,18 @@ export default function (pi: ExtensionAPI) {
     promptSnippet: "Run shell commands (long-running ones auto-background after 120s)",
     parameters: bashParamSchema,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
-      const p = params as { command: string; run_in_background?: boolean; description?: string };
-      const ui = ctx.ui;
-
       await ensureShims();
-      const blocked = uvBlockedMessage(p.command);
+      const blocked = uvBlockedMessage(params.command);
       if (blocked) throw new Error(blocked);
-
-      if (p.run_in_background) {
-        // Explicit background: the same detached-process shape as the auto-background
-        // path, only the log lives under this session's log directory.
-        const id = randomBytes(8).toString("hex");
-        const logPath = join(logDir(ctx.sessionManager.getSessionId()), `${id}.log`);
-        const { proc, pid, exit } = spawnWithFileOutput(p.command, ctx.cwd, logPath);
-
-        const task: Task = {
-          id, command: p.command, pid, startedAt: Date.now(), cwd: ctx.cwd, proc, logPath, exit,
-        };
-        tasks.set(id, task);
-        renderSidebar(tasks, ui);
-        proc.unref();
-        exit.then((code) => completeDirectTask(task, code, ui));
-
-        return {
-          content: [{ type: "text" as const, text: startCard(task, logPath) }],
-          details: undefined,
-        };
-      }
-
-      // Foreground with auto-background
-      return runForeground(p.command, ui, ctx.cwd, logDir(ctx.sessionManager.getSessionId()), signal, onUpdate);
+      return runForeground(toolCallId, params.command, ctx.ui, ctx.cwd, logDir(ctx.sessionManager.getSessionId()), signal, onUpdate);
     },
   });
 
-  // background_task — list / kill
+  // background_task — manage work that has already moved to the background
   pi.registerTool({
     name: "background_task",
     label: "background_task",
-    // The snippet names the three actions; a description that only reordered them said
-    // nothing the list had not, so it carries what the list cannot: what each one does.
-    description: "List, kill, or wait for background tasks. wait blocks for a while, then reports status, a fresh tail and the log path — the task keeps running; kill stops one and keeps its log.",
+    description: "List, kill, or wait for existing background tasks. Wait returns the outcome or a snapshot without stopping the task. Kill confirms that the task stopped or reports a timeout and keeps its log.",
     promptSnippet: "Manage background tasks: list, kill, wait",
     parameters: taskSchema,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -808,7 +800,7 @@ export default function (pi: ExtensionAPI) {
       if (params.action === "list") {
         const lines: string[] = [];
         for (const task of tasks.values()) {
-          if (task.done) continue;
+          if (task.done || !task.backgrounded) continue;
           const seconds = Math.floor((Date.now() - task.startedAt) / 1000);
           lines.push(`${task.id} ${seconds}s`);
         }
@@ -822,42 +814,25 @@ export default function (pi: ExtensionAPI) {
       if (params.action === "wait") {
         if (!params.taskId) throw new Error("taskId is required for wait.");
         const task = tasks.get(params.taskId);
-        if (!task) throw new Error(`Unknown background task: ${params.taskId}`);
+        if (!task?.backgrounded) throw new Error(`Unknown background task: ${params.taskId}`);
 
-        const isRunning = (): boolean => !task.done;
         const seconds = Math.min(WAIT_MAX_SECONDS, Math.max(0, params.seconds ?? WAIT_DEFAULT_SECONDS));
-        const deadline = Date.now() + seconds * 1_000;
-
-        // Registered only while this wait is live AND hands the outcome over: on timeout
-        // the registration is dropped again, because then the completion card is the only
-        // thing left that can deliver the outcome. Never claimed after a timeout or an
-        // abort — a wait that did not see the end must not suppress the card that did.
-        let handedOver = !isRunning();
-        if (!handedOver) {
-          waitInFlight.add(task.id);
-          try {
-            while (isRunning()) {
-              if (signal?.aborted || Date.now() >= deadline) break;
-              await new Promise((r) => setTimeout(r, 250));
-            }
-            handedOver = !isRunning();
-          } finally {
-            if (!handedOver) waitInFlight.delete(task.id);
-          }
-        }
-
-        const waited = formatDuration(Date.now() - (deadline - seconds * 1_000));
+        const waitStarted = Date.now();
+        const handedOver = await waitForTask(task, seconds * 1_000, signal);
+        const waited = formatDuration(Date.now() - waitStarted);
         const logPath = task.logPath;
-        const tail = excerptLines(logPath, CARD_EXCERPT_LINES, CARD_EXCERPT_CHARS);
+        const failed = handedOver && task.status === "failed";
+        const tail = excerptLines(logPath, failed ? MAX_OUTPUT_LINES : CARD_EXCERPT_LINES,
+          failed ? MAX_OUTPUT_BYTES : CARD_EXCERPT_CHARS);
         const status = handedOver
-          ? task.exitCode === 0 ? "completed" : `failed (exit ${task.exitCode ?? "?"})`
+          ? finalStatus(task)
           : signal?.aborted
             ? `wait cancelled after ${waited}; still running, unaffected`
             : `still running after ${waited} (not a failure; the task is unaffected)`;
         return {
           content: [{
             type: "text" as const,
-            text: taskCard(task, { tail, logPath, status, duration: Date.now() - task.startedAt }),
+            text: taskCard(task, { tail, logPath, status, duration: (task.endTime ?? Date.now()) - task.startedAt }),
           }],
           details: undefined,
         };
@@ -868,24 +843,14 @@ export default function (pi: ExtensionAPI) {
       if (params.action !== "kill") throw new Error(`Unsupported action: ${params.action}`);
       if (!params.taskId) throw new Error("taskId is required for kill.");
       const task = tasks.get(params.taskId);
-      if (!task) throw new Error(`Unknown background task: ${params.taskId}`);
-      if (task.done) {
-        return {
-          content: [{ type: "text" as const, text: `Task ${task.id} is already finished.` }],
-          details: undefined,
-        };
-      }
-      // Signal first: a kill that fails must leave the task reporting, not silently vanish.
-      try { process.kill(-task.pid, "SIGTERM"); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-      task.cancelled = true;
-      // The log stays: the card names it, and a kill is exactly the case where the output
-      // is worth reading afterwards. /bg → Remove still deletes it.
-      tasks.delete(task.id);
-      renderSidebar(tasks, ui);
+      if (!task?.backgrounded) throw new Error(`Unknown background task: ${params.taskId}`);
+      const force = params.force ?? false;
+      const status = task.done ? "already finished"
+        : await stopTask(task, { force, user: false }, signal) ? "stopped"
+          : signal?.aborted ? "stop wait cancelled; the task remains tracked"
+            : `stop timed out; the task remains tracked${force ? "" : "; retry with force: true if needed"}`;
       return {
-        content: [{ type: "text" as const, text: `Stopped background task ${task.id}.` }],
+        content: [{ type: "text" as const, text: `Background task ${task.id}: ${status}. Log: ${task.logPath}` }],
         details: undefined,
       };
     },
@@ -898,9 +863,9 @@ export default function (pi: ExtensionAPI) {
       const ui = ctx.ui as ExtensionUIContext;
 
       while (true) {
-        const running = [...tasks.values()].filter(t => !t.done)
+        const running = [...tasks.values()].filter(t => t.backgrounded && !t.done)
           .sort((a, b) => b.startedAt - a.startedAt);
-        const terminal = [...tasks.values()].filter(t => t.done)
+        const terminal = [...tasks.values()].filter(t => t.backgrounded && t.done)
           .sort((a, b) => b.startedAt - a.startedAt);
         const all = [...running, ...terminal];
 
@@ -911,10 +876,9 @@ export default function (pi: ExtensionAPI) {
 
         const items = all.map(t => {
           const isTerminal = t.done;
-          const failed = t.exitCode !== undefined && t.exitCode !== 0;
-          const icon = failed ? "✗" : isTerminal ? "✓" : "▶";
-          const cmd = t.command.length > 40 ? t.command.slice(0, 37) + "..." : t.command;
-          const status = isTerminal ? (failed ? "failed" : "done") : `running (${formatDuration(Date.now() - t.startedAt)})`;
+          const icon = t.status === "failed" ? "✗" : t.status === "killed" ? "■" : isTerminal ? "✓" : "▶";
+          const cmd = truncateToWidth(sanitize(t.command).replace(/\s+/g, " "), 40, "…");
+          const status = isTerminal ? finalStatus(t) : t.stop ? "stop requested" : `running (${formatDuration(Date.now() - t.startedAt)})`;
           return `${icon} ${t.id.slice(-8)}: ${cmd} · ${status}`;
         });
 
@@ -929,71 +893,32 @@ export default function (pi: ExtensionAPI) {
         const label = task.id.slice(-8);
         const isRunning = !task.done;
 
+        const stopAction = task.stop ? "Force kill" : "Kill";
         const actions = isRunning
-          ? ["Show Output", "Kill", "← Back"]
+          ? ["Show Output", stopAction, "← Back"]
           : ["Show Output", "Remove", "← Back"];
 
-        const cmdTitle = task.command.length > 40 ? task.command.slice(0, 37) + "..." : task.command;
+        const cmdTitle = truncateToWidth(sanitize(task.command).replace(/\s+/g, " "), 40, "…");
         const action = await ui.select(`▶ ${label}: ${cmdTitle}`, actions);
         if (action === undefined) return;
 
         if (action === "← Back") continue;
 
         if (action === "Show Output") {
-          let output = "(no output)";
-          try {
-            output = await readFile(task.logPath, "utf8") || "(empty)";
-          } catch { /* best-effort */ }
-          const dur = formatDuration(Date.now() - task.startedAt);
-          const meta = `Command: ${task.command}\nPID: ${task.pid} · Duration: ${dur}\nLog: ${task.logPath}`;
-          await ui.editor(`Output: ${label}`, `${meta}\n\n--- OUTPUT ---\n${output}`);
+          await showLiveLog(ui, task, sanitize);
           continue;
         }
 
-        if (action === "Kill") {
-          // Ask for a reason so the agent isn't left guessing why
-          const reason = await ui.input(
-            `Kill task ${label}?`,
-            "Reason (sent to agent, optional)",
-          );
-          if (reason === undefined) continue; // cancelled — abort kill
-          const killedLogPath = task.logPath;
-          const killedTail = excerptLines(killedLogPath, CARD_EXCERPT_LINES, CARD_EXCERPT_CHARS);
-          task.cancelled = true;
-          try { process.kill(-task.pid, "SIGTERM"); } catch { /* best-effort */ }
-          // The log stays: the card above names it, and a kill is exactly the case where
-          // the output is worth reading afterwards. Remove still deletes it.
-          tasks.delete(task.id);
-          renderSidebar(tasks, ui);
-          const trimmed = reason.trim();
-          const killStatus = trimmed ? `killed by user: ${trimmed}` : "killed by user";
-          const killShown = Date.now() - task.startedAt;
-          const killDetails: CompletionCardDetails = {
-            taskId: task.id,
-            status: killStatus,
-            reason: trimmed || undefined,
-            command: task.command,
-            durationMs: killShown,
-            logPath: killedLogPath,
-            tail: killedTail,
-          };
-          pi.sendMessage(
-            {
-              customType: "background-bash-completion",
-              content: taskCard(task, {
-                tail: killedTail,
-                logPath: killedLogPath,
-                status: killStatus,
-                duration: killShown,
-              }),
-              details: killDetails,
-              display: true,
-            },
-            // Same reason as the completion notice: followUp can be dropped before the
-            // run would stop, and this message is the only way the typed reason reaches
-            // the model.
-            { deliverAs: "steer", triggerTurn: true },
-          );
+        if (action === "Kill" || action === "Force kill") {
+          const reason = await ui.input(`${action} task ${label}?`, "Reason (sent to agent, optional)");
+          if (reason === undefined) continue;
+          try {
+            if (!await stopTask(task, { force: action === "Force kill", user: true, reason: reason.trim() || task.stop?.reason })) {
+              ui.notify("Stop timed out; the task and its log are still tracked", "warning");
+            }
+          } catch (error) {
+            ui.notify(`Could not stop task: ${errnoOf(error)}`, "error");
+          }
           continue;
         }
 
@@ -1009,13 +934,22 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── Event hooks ───────────────────────────────────────────────────────────
-  pi.on("session_shutdown", () => {
-    sessionStale = true;
+  pi.on("session_shutdown", async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     stopSidebarTicker();
-    // Nothing is restored on the next start: a reload kills what this session started.
-    for (const task of tasks.values()) {
-      try { process.kill(-task.pid, "SIGTERM"); } catch { /* best-effort */ }
-    }
+    // No live task is restored. Do not signal finished groups (their IDs may
+    // have been reused); keep all retained logs for later inspection.
+    const live = [...tasks.values()].filter((task) => !task.done);
+    await Promise.all(live.map(async (task) => {
+      if (task.backgrounded) {
+        try { await stopTask(task, { force: true, user: false }); } catch { /* best-effort */ }
+      } else {
+        killTree(task.pid);
+      }
+    }));
+    sessionStale = true;
+    for (const task of live) if (task.stopWatcher) clearInterval(task.stopWatcher);
     tasks.clear();
   });
 
