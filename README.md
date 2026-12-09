@@ -10,7 +10,12 @@ pi install git:github.com/Insanitier/pi-background-bash
 
 Run commands with `bash` normally. They start in the foreground from the agent's perspective. If a command is still running after 180 seconds (3 minutes), the tool returns a task ID and the **same process and log** continue in the background. There is no separate background-start option. Commands use Bash's normal environment and command lookup; the extension does not intercept Python tooling.
 
-The `bg` tool supports `list`, `kill`, and `wait` for existing tasks. Completion is reported automatically, so there is no need to poll. `bg wait <id> [seconds]` returns the outcome or a snapshot without stopping the task (default 30s, max 60s, `0` looks now). `bg kill <id>` requests a normal stop and checks that the process group exits. When it times out, the task stays visible and `/bg` offers **Force kill**.
+The `bg` tool manages existing tasks:
+
+- `bg list` lists running background tasks.
+- `bg status <id>` returns an immediate snapshot with current output, the log path, and the task state.
+- `bg wait <id>` waits for the final result without a timeout. Escape cancels the wait, not the background process.
+- `bg kill <id>` requests a normal stop and checks that the process group exits. If the stop times out, the task stays visible and `/bg` offers **Force kill**.
 
 Every card has the same shape — description (command, task ID), a bounded tail of the output, the log path, then the outcome on the last line:
 
@@ -26,7 +31,7 @@ Excerpts are sanitized (escape sequences and control characters are stripped) an
 
 Foreground `bash` calls return a head-and-tail excerpt of up to 4 KB. After 2 seconds, calls still running can stream progress. Escape before handover kills the foreground process group and returns `Command aborted.` with the recent output and log path. Normal foreground completion removes its temporary log.
 
-The handover card says to `wait` only when the next step depends on the result. Otherwise, continue independent work or end the turn and let the completion notice arrive. A wait that times out or is cancelled leaves the job running and does not suppress its completion notice.
+The handover card says to `wait` only when the next step depends on the result. Otherwise, continue independent work or end the turn and let the completion notice arrive. A snapshot or a cancelled wait does not suppress the completion notice.
 
 In `/bg`, **Kill** requests a stop without asking for a reason. **Force kill** is offered only after a stop times out. **Show Output** opens a read-only log view that follows new output. Use ↑/↓ or Page Up/Page Down to scroll, End to follow again, and Esc or `q` to close. The viewer reads a bounded tail; the full session log stays at the displayed path. Completed and stopped records remain in `/bg` until removed. Exiting Pi stops running jobs and keeps their logs, but does not restore running jobs in a later session. Keep the command in the submitted shell's foreground; manually detaching with `&`, `nohup` or `setsid` is outside this workflow.
 

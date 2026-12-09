@@ -25,10 +25,6 @@ const MAX_OUTPUT_BYTES = 8 * 1024;
 const MAX_OUTPUT_LINES = 100;
 const CARD_EXCERPT_CHARS = 1024;
 const CARD_EXCERPT_LINES = 20;
-// How long `wait` may block before handing control back with a snapshot. The point is
-// that a wait must never be able to hide the model from a task for 40 minutes.
-const WAIT_DEFAULT_SECONDS = 30;
-const WAIT_MAX_SECONDS = 60;
 // Overridable so the verify script can exercise the auto-background path.
 const AUTO_BG_TIMEOUT_MS = Number(process.env.BACKGROUND_BASH_AUTO_BG_MS ?? 180_000);
 const AUTO_BG_LABEL = `${Math.max(1, Math.round(AUTO_BG_TIMEOUT_MS / 1000))}s`;
@@ -48,6 +44,7 @@ type Task = {
   id: string;
   toolCallId: string;
   command: string;
+  proc: ChildProcess;
   pid: number;
   startedAt: number;
   logPath: string;
@@ -120,21 +117,29 @@ function groupExists(pid: number): boolean {
   }
 }
 
-function waitForTask(task: Task, ms: number, signal?: AbortSignal, deliversResult = true): Promise<boolean> {
-  if (signal?.aborted) return Promise.resolve(false);
+// Only stop confirmation has a deadline. A result waiter can leave on cancellation,
+// without signalling the process or claiming its eventual completion notice.
+function waitForTask(task: Task, ms?: number, signal?: AbortSignal, deliversResult = true): Promise<boolean> {
   if (task.done) return Promise.resolve(true);
-  if (ms <= 0) return Promise.resolve(false);
+  if (signal?.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
     const settle = (done: boolean) => {
       task.waiters.delete(onEnd);
+      if (task.waiters.size === 0) {
+        task.proc.unref();
+        task.stopWatcher?.unref();
+      }
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
       resolve(done);
     };
     const onEnd = () => settle(true);
     const onAbort = () => settle(false);
-    const timer = setTimeout(onAbort, ms);
+    const timer = ms === undefined ? undefined : setTimeout(onAbort, ms);
     task.waiters.set(onEnd, deliversResult);
+    // A pending tool call needs a live event-loop handle even in non-interactive Pi.
+    task.proc.ref();
+    task.stopWatcher?.ref();
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
@@ -283,9 +288,9 @@ function taskCard(task: Task, opts: { tail?: string; logPath?: string; status: s
  *  Deliberately not "looks stuck → kill": a quiet log is not evidence of a hung job. */
 function runningHints(id: string): string {
   return [
-    `Need the result before continuing? → bg wait ${id} [seconds]`,
+    `Need the final result before continuing? → bg wait ${id}`,
     "Otherwise, continue independent work or end the turn; completion is reported automatically.",
-    `Need a snapshot? → bg wait ${id} 0`,
+    `Need a snapshot? → bg status ${id}`,
     `Need to stop the task? → bg kill ${id}`,
   ].join("\n");
 }
@@ -438,7 +443,7 @@ export default function (pi: ExtensionAPI) {
     if (task.stop && groupExists(task.pid)) {
       if (!task.stopWatcher) {
         task.stopWatcher = setInterval(() => completeTask(task, outcome, ui), 100);
-        task.stopWatcher.unref();
+        if (task.waiters.size === 0) task.stopWatcher.unref();
       }
       return;
     }
@@ -515,7 +520,7 @@ export default function (pi: ExtensionAPI) {
 
     const { proc, pid, exit } = spawnWithFileOutput(command, cwd, logPath);
 
-    const task: Task = { id, toolCallId, command, pid, startedAt: Date.now(), logPath, waiters: new Map() };
+    const task: Task = { id, toolCallId, command, proc, pid, startedAt: Date.now(), logPath, waiters: new Map() };
     tasks.set(id, task);
     updateStatus(ui);
 
@@ -586,11 +591,8 @@ export default function (pi: ExtensionAPI) {
   }, { additionalProperties: false });
 
   const taskSchema = Type.Object({
-    action: StringEnum(["list", "kill", "wait"] as const),
+    action: StringEnum(["list", "status", "wait", "kill"] as const),
     taskId: Type.Optional(Type.String({ description: "Task ID" })),
-    seconds: Type.Optional(Type.Number({
-      description: "wait only: how long to block before returning a snapshot (default 30, max 60, 0 = look now)",
-    })),
   }, { additionalProperties: false });
 
   // ── Register tools ───────────────────────────────────────────────────────
@@ -611,7 +613,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "bg",
     label: "bg",
-    description: "Manage existing background Bash tasks.",
+    description: "Manage background Bash tasks. Status takes a snapshot; wait blocks until exit or cancellation.",
     parameters: taskSchema,
     async execute(_toolCallId, params, signal) {
       if (params.action === "list") {
@@ -627,24 +629,21 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
-      if (params.action === "wait") {
-        if (!params.taskId) throw new Error("taskId is required for wait.");
+      if (params.action === "wait" || params.action === "status") {
+        if (!params.taskId) throw new Error(`taskId is required for ${params.action}.`);
         const task = tasks.get(params.taskId);
         if (!task?.backgrounded) throw new Error(`Unknown background task: ${params.taskId}`);
 
-        const seconds = Math.min(WAIT_MAX_SECONDS, Math.max(0, params.seconds ?? WAIT_DEFAULT_SECONDS));
-        const waitStarted = Date.now();
-        const handedOver = await waitForTask(task, seconds * 1_000, signal);
-        const waited = formatDuration(Date.now() - waitStarted);
+        const waiting = params.action === "wait";
+        if (waiting) await waitForTask(task, undefined, signal);
         const logPath = task.logPath;
-        const failed = handedOver && task.status === "failed";
+        const failed = task.status === "failed";
         const tail = excerptLines(logPath, failed ? MAX_OUTPUT_LINES : CARD_EXCERPT_LINES,
           failed ? MAX_OUTPUT_BYTES : CARD_EXCERPT_CHARS);
-        const status = handedOver
-          ? finalStatus(task)
-          : signal?.aborted
-            ? `wait cancelled after ${waited}; still running, unaffected`
-            : `still running after ${waited} (not a failure; the task is unaffected)`;
+        const status = task.done ? finalStatus(task)
+          : waiting ? "wait cancelled; task still running"
+            : task.stop === "timed-out" ? "running (stop timed out)"
+              : task.stop ? "running (stop requested)" : "running";
         return {
           content: [{
             type: "text" as const,

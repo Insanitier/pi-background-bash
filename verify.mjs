@@ -30,11 +30,11 @@
  *      its TERM-ignoring child is not — and only the /bg menu can escalate
  *  10. one report per job, always: the report carries the job id and the exact toolCallId
  *      that spawned it, and a deliberate stop does not wake the agent
- *  11. a wait that timed out, or was aborted, leaves the wake to the completion report
+ *  11. aborting a wait releases the caller without stopping the job or suppressing the report
  *  12. /bg stops directly without asking for input, releases an active wait, and opens
  *      the shared live-log viewer with Show Output
- *  13. the wait paths the model can hit: a snapshot (wait 0), a bounded wait, a wait on a
- *      finished task, a bounded wait that does not swallow the card
+ *  13. status returns a snapshot without claiming the outcome; wait stays pending until
+ *      exit or cancellation and is immediate for finished jobs
  *  14. cards: description (command, id) -> tail -> log -> outcome LAST, evidence-sized for
  *      a failure, head-and-tail with the middle named, terminal escapes stripped
  *  15. a foreground command: abort (Escape) kills its whole group, a death by signal is
@@ -304,9 +304,9 @@ check(
 			`⟳ "${shortOf(autoCommand)}" (${autoBg.id}) — auto-backgrounded after ${AUTO_BG_LABEL}; still running; full log: ${TASK_ROOT}/${autoBg.id}.log` &&
 		autoLines[1] === "warming up" &&
 		autoLines[2] ===
-			`Need the result before continuing? → bg wait ${autoBg.id} [seconds]` &&
+			`Need the final result before continuing? → bg wait ${autoBg.id}` &&
 		autoLines[3] === "Otherwise, continue independent work or end the turn; completion is reported automatically." &&
-		autoLines[4] === `Need a snapshot? → bg wait ${autoBg.id} 0` &&
+		autoLines[4] === `Need a snapshot? → bg status ${autoBg.id}` &&
 		autoLines[5] === `Need to stop the task? → bg kill ${autoBg.id}`,
 	JSON.stringify({ lines: autoLines }),
 );
@@ -376,46 +376,42 @@ check(
 );
 check(
 	"waiting on a finished task returns the same shape, immediately",
-	(await task({ action: "wait", taskId: waitedCall.id, seconds: 0 })) === waitText,
-	await task({ action: "wait", taskId: waitedCall.id, seconds: 0 }),
+	(await task({ action: "wait", taskId: waitedCall.id })) === waitText &&
+		(await task({ action: "status", taskId: waitedCall.id })) === waitText,
+	waitText,
 );
 
-// ── 7b. A wait that timed out leaves the wake to the report ────────────────
-const timeoutCall = await bash("echo timeout-me; sleep 2.5");
-const timeoutText = await task({ action: "wait", taskId: timeoutCall.id, seconds: 1 });
-const timeoutReported = await until(() => cardsFor(timeoutCall.id).length === 1);
-const timeoutReport = cardsFor(timeoutCall.id)[0];
-check(
-	"a wait that timed out hands back a snapshot and still lets the report through, drawn once",
-	lastLine(timeoutText) === "Status: still running after 1s (not a failure; the task is unaffected)" &&
-		timeoutText.includes("timeout-me") &&
-		timeoutReported &&
-		cardsFor(timeoutCall.id).length === 1 &&
-		timeoutReport?.display === true &&
-		timeoutReport?.opts?.deliverAs === "steer" &&
-		timeoutReport?.opts?.triggerTurn === true &&
-		lastLine(String(timeoutReport?.content)) === "Status: completed",
-	JSON.stringify({ id: timeoutCall.id, wait: timeoutText, reports: cardsFor(timeoutCall.id).length, opts: timeoutReport?.opts }),
-);
-
-// ── 7c. An aborted wait leaves the wake to the report ──────────────────────
-const cancelCall = await bash("echo cancel-me; sleep 2.5");
+// ── 7b. A snapshot does not resolve a wait; cancellation leaves the job alive ──
+const releaseCancelled = join(WORK_DIR, "release-cancelled");
+const cancelCall = await bash(`echo cancel-me; while [ ! -f ${JSON.stringify(releaseCancelled)} ]; do sleep 0.05; done; echo finished-after-cancel`);
 const cancelController = new AbortController();
-const cancelledWait = task({ action: "wait", taskId: cancelCall.id, seconds: 30 }, cancelController.signal);
-await sleep(300);
+let waitSettled = false;
+const cancelledWait = task({ action: "wait", taskId: cancelCall.id }, cancelController.signal)
+	.then((text) => { waitSettled = true; return text; });
+const duringWait = await task({ action: "status", taskId: cancelCall.id });
+check(
+	"status returns while wait stays pending on the same running task",
+	lastLine(duringWait) === "Status: running" && !waitSettled,
+	JSON.stringify({ duringWait, waitSettled }),
+);
 cancelController.abort();
 const cancelledText = await cancelledWait;
+const runningAfterCancel = await task({ action: "status", taskId: cancelCall.id });
+writeFileSync(releaseCancelled, "");
 const cancelReported = await until(() => cardsFor(cancelCall.id).length === 1);
 const cancelReport = cardsFor(cancelCall.id)[0];
 check(
-	"an aborted wait reports itself cancelled and still lets the card through",
-	/^Status: wait cancelled after \d+s; still running, unaffected$/.test(lastLine(cancelledText)) &&
-		cancelledText.includes("cancel-me") &&
+	"an aborted wait leaves the task running and still lets the eventual completion wake the agent",
+	lastLine(cancelledText) === "Status: wait cancelled; task still running" &&
+		lastLine(runningAfterCancel) === "Status: running" &&
 		cancelReported &&
 		cardsFor(cancelCall.id).length === 1 &&
 		cancelReport?.display === true &&
-		cancelReport?.opts?.deliverAs === "steer",
-	JSON.stringify({ id: cancelCall.id, wait: cancelledText, reports: cardsFor(cancelCall.id).length, opts: cancelReport?.opts }),
+		cancelReport?.opts?.deliverAs === "steer" &&
+		cancelReport?.opts?.triggerTurn === true &&
+		String(cancelReport?.content).includes("finished-after-cancel") &&
+		lastLine(String(cancelReport?.content)) === "Status: completed",
+	JSON.stringify({ id: cancelCall.id, wait: cancelledText, runningAfterCancel, report: cancelReport }),
 );
 
 // ── 7d. A foreground task is not a background task yet ─────────────────────
@@ -522,7 +518,7 @@ check(
 	JSON.stringify({ menuItems, actions }),
 );
 const waitingVictim = await bash("exec sleep 30");
-const waitingOnVictim = task({ action: "wait", taskId: waitingVictim.id, seconds: 5 });
+const waitingOnVictim = task({ action: "wait", taskId: waitingVictim.id });
 pickedKill = false;
 await commands.get("bg").handler(undefined, ctx);
 const stoppedWait = await waitingOnVictim;
@@ -638,28 +634,29 @@ check(
 	JSON.stringify({ logPath: cardsFor(successCall.id)[0]?.details?.logPath }),
 );
 
-// ── 11. Snapshot (wait 0), a bounded wait, and the card that follows ───────
-const snapshotCall = await bash("echo started-work; sleep 3.5; echo finished-work");
-await sleep(200);
-const peekText = await task({ action: "wait", taskId: snapshotCall.id, seconds: 0 });
+// ── 11. A status snapshot does not swallow the completion card ─────────────
+const releaseSnapshot = join(WORK_DIR, "release-snapshot");
+const snapshotCall = await bash(`echo started-work; while [ ! -f ${JSON.stringify(releaseSnapshot)} ]; do sleep 0.05; done; echo finished-work`);
+const peekText = await task({ action: "status", taskId: snapshotCall.id });
 check(
-	"wait 0 returns status, tail and log path, and leaves the task running",
+	"status returns the current output and log path without waiting for exit",
 	snapshotCall.id !== undefined &&
 		peekText.includes("started-work") &&
 		peekText.includes("Log: ") &&
-		lastLine(peekText) === "Status: still running after 0s (not a failure; the task is unaffected)",
+		lastLine(peekText) === "Status: running",
 	JSON.stringify({ id: snapshotCall.id, text: peekText }),
 );
-const boundedText = await task({ action: "wait", taskId: snapshotCall.id, seconds: 1 });
-const boundedReported = await until(() => cardsFor(snapshotCall.id).length === 1, 10_000);
+writeFileSync(releaseSnapshot, "");
+const snapshotReported = await until(() => cardsFor(snapshotCall.id).length === 1, 10_000);
+const snapshotReport = cardsFor(snapshotCall.id)[0];
 check(
-	"a wait that timed out does not swallow the completion card",
-	lastLine(boundedText) === "Status: still running after 1s (not a failure; the task is unaffected)" &&
-		boundedReported &&
+	"after status, an unclaimed completion still wakes the agent exactly once",
+	snapshotReported &&
 		cardsFor(snapshotCall.id).length === 1 &&
-		String(cardsFor(snapshotCall.id)[0]?.content).includes("finished-work") &&
-		lastLine(String(cardsFor(snapshotCall.id)[0]?.content)) === "Status: completed",
-	JSON.stringify({ id: snapshotCall.id, wait: boundedText, reports: cardsFor(snapshotCall.id).length, card: cardsFor(snapshotCall.id)[0]?.content }),
+		snapshotReport?.opts?.triggerTurn === true &&
+		String(snapshotReport?.content).includes("finished-work") &&
+		lastLine(String(snapshotReport?.content)) === "Status: completed",
+	JSON.stringify({ id: snapshotCall.id, card: snapshotReport }),
 );
 
 // ── 12. Foreground: Escape kills, a signal is named, a failure throws ───────
@@ -726,11 +723,12 @@ try {
 }
 const taskTool = tools.get("bg");
 check(
-	"bg exposes no force field, output action, or duplicate system-prompt summary",
+	"bg exposes list, status, wait and kill without timeout or force fields",
 	outputGone &&
 		(taskTool.promptGuidelines ?? []).length === 0 &&
 		taskTool.promptSnippet === undefined &&
-		Object.keys(taskTool.parameters.properties).join(",") === "action,taskId,seconds" &&
+		taskTool.parameters.properties.action.enum?.join(",") === "list,status,wait,kill" &&
+		Object.keys(taskTool.parameters.properties).join(",") === "action,taskId" &&
 		taskTool.parameters.additionalProperties === false,
 	JSON.stringify({ outputGone, snippet: taskTool.promptSnippet, schema: taskTool.parameters }),
 );
