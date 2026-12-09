@@ -31,6 +31,8 @@ const AUTO_BG_LABEL = `${Math.max(1, Math.round(AUTO_BG_TIMEOUT_MS / 1000))}s`;
 const QUICK_COMPLETION_MS = 2_000;
 const STOP_TIMEOUT_MS = 3_000;
 const FORCE_STOP_TIMEOUT_MS = 750;
+// Let an explicit result read arriving with process exit claim the outcome first.
+const COMPLETION_GRACE_MS = 200;
 // The foreground return is the only view of a command that finished — its log is deleted
 // right after — so this tier is not a pointer and must not be sized like one. 4 KB is the
 // knee of the coverage curve: 91% of real command output fits whole, against 60% at 1 KB.
@@ -55,7 +57,8 @@ type Task = {
   endTime?: number;
   stop?: "requested" | "timed-out";
   stopWatcher?: NodeJS.Timeout;
-  waiters: Map<() => void, boolean>; // true when this waiter delivers the result to the model
+  waiters: Set<() => void>;
+  completionTimer?: NodeJS.Timeout;
 };
 
 /** One directory per session, holding one log file per task. Keyed by session so two Pi
@@ -119,7 +122,7 @@ function groupExists(pid: number): boolean {
 
 // Only stop confirmation has a deadline. A result waiter can leave on cancellation,
 // without signalling the process or claiming its eventual completion notice.
-function waitForTask(task: Task, ms?: number, signal?: AbortSignal, deliversResult = true): Promise<boolean> {
+function waitForTask(task: Task, ms?: number, signal?: AbortSignal): Promise<boolean> {
   if (task.done) return Promise.resolve(true);
   if (signal?.aborted) return Promise.resolve(false);
   return new Promise((resolve) => {
@@ -136,7 +139,7 @@ function waitForTask(task: Task, ms?: number, signal?: AbortSignal, deliversResu
     const onEnd = () => settle(true);
     const onAbort = () => settle(false);
     const timer = ms === undefined ? undefined : setTimeout(onAbort, ms);
-    task.waiters.set(onEnd, deliversResult);
+    task.waiters.add(onEnd);
     // A pending tool call needs a live event-loop handle even in non-interactive Pi.
     task.proc.ref();
     task.stopWatcher?.ref();
@@ -288,9 +291,9 @@ function taskCard(task: Task, opts: { tail?: string; logPath?: string; status: s
  *  Deliberately not "looks stuck → kill": a quiet log is not evidence of a hung job. */
 function runningHints(id: string): string {
   return [
-    `Need the final result before continuing? → bg wait ${id}`,
+    `Need the final result before continuing? → bg result ${id} with wait: true`,
     "Otherwise, continue independent work or end the turn; completion is reported automatically.",
-    `Need a snapshot? → bg status ${id}`,
+    `Need a snapshot? → bg result ${id}`,
     `Need to stop the task? → bg kill ${id}`,
   ].join("\n");
 }
@@ -436,6 +439,42 @@ export default function (pi: ExtensionAPI) {
     return task.outcome?.signal ? `killed (${task.outcome.signal})` : `failed (exit ${task.outcome?.code ?? "?"})`;
   };
 
+  const reportCompletion = (task: Task, wake: boolean): void => {
+    const { outcome, endTime, status: jobStatus } = task;
+    if (!outcome || endTime === undefined || !jobStatus) return;
+    clearTimeout(task.completionTimer);
+    task.completionTimer = undefined;
+
+    const status = finalStatus(task);
+    const logPath = task.logPath;
+    const failed = task.status === "failed";
+    const tail = excerptLines(logPath, failed ? MAX_OUTPUT_LINES : CARD_EXCERPT_LINES,
+      failed ? MAX_OUTPUT_BYTES : CARD_EXCERPT_CHARS);
+    const shown = endTime - task.startedAt;
+    const details: CompletionCardDetails = {
+      taskId: task.id,
+      status,
+      exitCode: outcome.code ?? undefined,
+      command: task.command,
+      durationMs: shown,
+      logPath,
+      tail,
+      backgroundJob: {
+        toolCallId: task.toolCallId, id: task.id, status: jobStatus,
+        exitCode: outcome.code, signal: outcome.signal, endTime,
+      },
+    };
+    // Always renderable: idle custom messages on Pi 1.7 can reach Tidy first
+    // during rendering, not through its message_start hook. Tidy then folds the
+    // report under the job. Visibility and starting another model turn are separate.
+    pi.sendMessage({
+      customType: "background-bash-completion",
+      content: taskCard(task, { tail, logPath, status, duration: shown }),
+      details,
+      display: true,
+    }, wake ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
+  };
+
   const completeTask = (task: Task, outcome: ExitOutcome, ui: ExtensionUIContext): void => {
     if (sessionStale || task.done) return;
     // The shell can close before its children. For requested stops, keep tracking
@@ -453,38 +492,9 @@ export default function (pi: ExtensionAPI) {
     task.outcome = outcome;
     task.endTime = Date.now();
     task.status = task.stop || outcome.signal ? "killed" : outcome.code === 0 ? "done" : "failed";
-    const deliveredByWait = [...task.waiters.values()].includes(true);
-    for (const settle of task.waiters.keys()) settle();
-
-    const status = finalStatus(task);
-    const logPath = task.logPath;
-    const failed = task.status === "failed";
-    const tail = excerptLines(logPath, failed ? MAX_OUTPUT_LINES : CARD_EXCERPT_LINES,
-      failed ? MAX_OUTPUT_BYTES : CARD_EXCERPT_CHARS);
-    const shown = task.endTime - task.startedAt;
-    const details: CompletionCardDetails = {
-      taskId: task.id,
-      status,
-      exitCode: outcome.code ?? undefined,
-      command: task.command,
-      durationMs: shown,
-      logPath,
-      tail,
-      backgroundJob: {
-        toolCallId: task.toolCallId, id: task.id, status: task.status,
-        exitCode: outcome.code, signal: outcome.signal, endTime: task.endTime,
-      },
-    };
-    // Always renderable: idle custom messages on Pi 1.7 can reach Tidy first
-    // during rendering, not through its message_start hook. Tidy then folds the
-    // report under the job. Visibility and starting another model turn are separate.
-    const wake = !shuttingDown && !deliveredByWait && !task.stop;
-    pi.sendMessage({
-      customType: "background-bash-completion",
-      content: taskCard(task, { tail, logPath, status, duration: shown }),
-      details,
-      display: true,
-    }, wake ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
+    if (shuttingDown || task.stop) reportCompletion(task, false);
+    else task.completionTimer = setTimeout(() => reportCompletion(task, !shuttingDown), COMPLETION_GRACE_MS);
+    for (const settle of task.waiters) settle();
     if (!shuttingDown) updateStatus(ui);
   };
 
@@ -498,7 +508,7 @@ export default function (pi: ExtensionAPI) {
       if (errnoOf(error) !== "ESRCH") throw error;
       // No signal was delivered; let the already-exiting shell report its real outcome.
     }
-    const stopped = await waitForTask(task, force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS, signal, false);
+    const stopped = await waitForTask(task, force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS, signal);
     if (!stopped && !signal?.aborted && task.stop) task.stop = "timed-out";
     return stopped;
   };
@@ -520,7 +530,7 @@ export default function (pi: ExtensionAPI) {
 
     const { proc, pid, exit } = spawnWithFileOutput(command, cwd, logPath);
 
-    const task: Task = { id, toolCallId, command, proc, pid, startedAt: Date.now(), logPath, waiters: new Map() };
+    const task: Task = { id, toolCallId, command, proc, pid, startedAt: Date.now(), logPath, waiters: new Set() };
     tasks.set(id, task);
     updateStatus(ui);
 
@@ -591,8 +601,9 @@ export default function (pi: ExtensionAPI) {
   }, { additionalProperties: false });
 
   const taskSchema = Type.Object({
-    action: StringEnum(["list", "status", "wait", "kill"] as const),
+    action: StringEnum(["list", "result", "kill"] as const),
     taskId: Type.Optional(Type.String({ description: "Task ID" })),
+    wait: Type.Optional(Type.Boolean({ description: "result only: wait until exit or cancellation (default false)" })),
   }, { additionalProperties: false });
 
   // ── Register tools ───────────────────────────────────────────────────────
@@ -613,7 +624,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "bg",
     label: "bg",
-    description: "Manage background Bash tasks. Status takes a snapshot; wait blocks until exit or cancellation.",
+    description: "Manage background Bash tasks. Result returns the current snapshot or the final outcome.",
     parameters: taskSchema,
     async execute(_toolCallId, params, signal) {
       if (params.action === "list") {
@@ -629,13 +640,14 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
-      if (params.action === "wait" || params.action === "status") {
-        if (!params.taskId) throw new Error(`taskId is required for ${params.action}.`);
+      if (params.action === "result") {
+        if (!params.taskId) throw new Error("taskId is required for result.");
         const task = tasks.get(params.taskId);
         if (!task?.backgrounded) throw new Error(`Unknown background task: ${params.taskId}`);
 
-        const waiting = params.action === "wait";
+        const waiting = params.wait === true;
         if (waiting) await waitForTask(task, undefined, signal);
+        if (task.completionTimer && !signal?.aborted) reportCompletion(task, false);
         const logPath = task.logPath;
         const failed = task.status === "failed";
         const tail = excerptLines(logPath, failed ? MAX_OUTPUT_LINES : CARD_EXCERPT_LINES,
@@ -740,6 +752,7 @@ export default function (pi: ExtensionAPI) {
         }
 
         if (action === "Remove") {
+          if (task.completionTimer) reportCompletion(task, !shuttingDown);
           try { unlinkSync(task.logPath); } catch { /* ok */ }
           tasks.delete(task.id);
           updateStatus(ui);
@@ -754,6 +767,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    for (const task of tasks.values()) if (task.completionTimer) reportCompletion(task, false);
     // No live task is restored. Do not signal finished groups (their IDs may
     // have been reused); keep all retained logs for later inspection.
     const live = [...tasks.values()].filter((task) => !task.done);

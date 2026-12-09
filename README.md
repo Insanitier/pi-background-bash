@@ -13,8 +13,7 @@ Run commands with `bash` normally. They start in the foreground from the agent's
 The `bg` tool manages existing tasks:
 
 - `bg list` lists running background tasks.
-- `bg status <id>` returns an immediate snapshot with current output, the log path, and the task state.
-- `bg wait <id>` waits for the final result without a timeout. Escape cancels the wait, not the background process.
+- `bg result <id>` returns immediately: a snapshot for a running task, or the final outcome for a finished task. Pass `wait: true` to wait for exit without a timeout. Escape cancels the wait, not the background process.
 - `bg kill <id>` requests a normal stop and checks that the process group exits. If the stop times out, the task stays visible and `/bg` offers **Force kill**.
 
 Every card has the same shape — description (command, task ID), a bounded tail of the output, the log path, then the outcome on the last line:
@@ -31,10 +30,10 @@ Excerpts are sanitized (escape sequences and control characters are stripped) an
 
 Foreground `bash` calls return a head-and-tail excerpt of up to 4 KB. After 2 seconds, calls still running can stream progress. Escape before handover kills the foreground process group and returns `Command aborted.` with the recent output and log path. Normal foreground completion removes its temporary log.
 
-The handover card says to `wait` only when the next step depends on the result. Otherwise, continue independent work or end the turn and let the completion notice arrive. A snapshot or a cancelled wait does not suppress the completion notice.
+Use `result` with `wait: true` only when the next step depends on the final result. Otherwise, continue independent work or end the turn and let the completion notice arrive. Reading the final result suppresses a pending wake; a running snapshot or a cancelled wait does not.
 
 In `/bg`, **Kill** requests a stop without asking for a reason. **Force kill** is offered only after a stop times out. **Show Output** opens a read-only log view that follows new output. Use ↑/↓ or Page Up/Page Down to scroll, End to follow again, and Esc or `q` to close. The viewer reads a bounded tail; the full session log stays at the displayed path. Completed and stopped records remain in `/bg` until removed. Exiting Pi stops running jobs and keeps their logs, but does not restore running jobs in a later session. Keep the command in the submitted shell's foreground; manually detaching with `&`, `nohup` or `setsid` is outside this workflow.
 
-With **Pi Tidy 0.14+**, background jobs appear under the Bash call that handed them over. Completion is delivered through `steer` when the model needs to be notified. If a wait already delivered the outcome, or the job was deliberately stopped by either the user or the model, a quiet completion record updates Tidy without waking the agent. An active `wait` returns the stopped outcome when the process group exits. Pi Tidy and `pi-processes` are not required.
+With **Pi Tidy 0.14+**, background jobs appear under the Bash call that handed them over. Completion is delivered through `steer` when the model needs to be notified. If `result` delivers the final outcome before the wake is sent, or the job was deliberately stopped, a quiet completion record updates Tidy without waking the agent. If a wait is active when the task is stopped, it returns the stopped outcome when the process group exits. Pi Tidy and `pi-processes` are not required.
 
 `npm test` runs the regression net (`verify.mjs`): module load, the background guidance, the card shape and ordering, sanitized tails, the completion rules above, deliberate stops, and the footer status clearing without a widget.
