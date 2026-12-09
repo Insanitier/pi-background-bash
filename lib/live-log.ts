@@ -424,16 +424,18 @@ export class LiveLogView implements Component {
   }
 
   private statusText(): string {
-    const parts = [`Log: ${singleLine(this.task.logPath)}`];
+    const parts: string[] = [];
     if (this.errorReason !== undefined) {
       parts.push(`read error: ${this.errorReason}`);
     } else {
+      parts.push(this.finished ? "finished" : this.following ? "following" : "paused");
       parts.push(`${this.lines.length} ${this.lines.length === 1 ? "line" : "lines"}`);
       if (this.truncated) {
         parts.push(`last ${Math.round(LIVE_LOG_MAX_TAIL_BYTES / 1024)} KiB of ${formatBytes(this.totalBytes)}`);
       }
-      parts.push(this.finished ? "finished" : this.following ? "following" : "paused");
     }
+    // Keep status visible when a long path has to be clipped on a narrow terminal.
+    parts.push(`Log: ${singleLine(this.task.logPath)}`);
     return parts.join(" · ");
   }
 }

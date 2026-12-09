@@ -45,13 +45,13 @@
  *      behind the real expand hint, log footer), the frame follows the outcome, and an
  *      entry written before the card existed still renders its text
  *
- * Isolation: HOME and PI_CODING_AGENT_DIR point into a temp dir, the session id is random,
- * and the log directory this run creates is removed at the end. Run it with
+ * Isolation: HOME, TMPDIR and PI_CODING_AGENT_DIR point into a throwaway tree,
+ * which is removed at the end. Run it with
  * `PI_SDK_DIR=... npm test` (or `node verify.mjs`); it takes about half a minute, the
  * force-stop checks waiting out their timeouts like the real ones.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -90,9 +90,14 @@ registerHooks({
 
 // ── 1. A throwaway HOME, a random session, and a 400 ms background window ────
 const AUTO_BG_MS = 400;
-const HOME = join(tmpdir(), `pi-background-bash-verify-${process.pid}`);
+// Make privacy checks independent of the caller's umask.
+process.umask(0o022);
+const HOME = mkdtempSync(join(tmpdir(), "pi-background-bash-verify-"));
 const AGENT_DIR = join(HOME, ".pi", "agent");
+const TEMP_ROOT = join(HOME, "tmp");
 mkdirSync(AGENT_DIR, { recursive: true });
+mkdirSync(TEMP_ROOT);
+process.env.TMPDIR = TEMP_ROOT;
 process.env.HOME = HOME;
 process.env.PI_CODING_AGENT_DIR = AGENT_DIR;
 process.env.BACKGROUND_BASH_AUTO_BG_MS = String(AUTO_BG_MS);
@@ -102,7 +107,6 @@ process.env.BACKGROUND_BASH_SELF_TEST = "1";
 const SESSION_ID = `verify-${process.pid}-${Math.random().toString(16).slice(2, 10)}`;
 const WORK_DIR = join(HOME, "work");
 mkdirSync(WORK_DIR, { recursive: true });
-const TASK_ROOT = join(tmpdir(), "pi-background-bash", Buffer.from(SESSION_ID).toString("base64url"));
 // The card can only say whole seconds; 400 ms rounds down, so the floor is what it prints.
 const AUTO_BG_LABEL = `${Math.max(1, Math.round(AUTO_BG_MS / 1000))}s`;
 
@@ -240,6 +244,28 @@ check(
 	[bashTool.description, bashTool.promptSnippet].every((text) => text?.includes(`after ${AUTO_BG_LABEL}`)),
 );
 
+// Load a separate module instance for each invalid Node timer value.
+const advertisedFallbacks = [];
+try {
+	for (const invalid of ["180000ms", "0", "2147483648"]) {
+		process.env.BACKGROUND_BASH_AUTO_BG_MS = invalid;
+		const url = pathToFileURL(EXTENSION);
+		url.searchParams.set("deadline", invalid);
+		const { default: register } = await import(url.href);
+		register({
+			registerTool(def) { if (def.name === "bash") advertisedFallbacks.push(def.promptSnippet); },
+			registerCommand() {}, registerMessageRenderer() {}, on() {},
+		});
+	}
+} finally {
+	process.env.BACKGROUND_BASH_AUTO_BG_MS = String(AUTO_BG_MS);
+}
+check(
+	"invalid or out-of-range handover delays fall back to 180s",
+	advertisedFallbacks.length === 3 && advertisedFallbacks.every((text) => text?.includes("after 180s")),
+	JSON.stringify(advertisedFallbacks),
+);
+
 // ── 4c. The shell inherits PATH and does not intercept Python tools ────────
 const pathBin = join(WORK_DIR, "bin");
 mkdirSync(pathBin);
@@ -288,6 +314,14 @@ const autoBg = await bash(autoCommand);
 const autoPid = Number(readFileSync(autoPidFile, "utf-8").trim());
 const autoLines = autoBg.text.split("\n");
 const autoLogPath = String(autoLines[0].split("full log: ")[1] ?? "");
+const TASK_ROOT = dirname(autoLogPath);
+const dirMode = statSync(TASK_ROOT).mode & 0o777;
+const logMode = statSync(autoLogPath).mode & 0o777;
+check(
+	"task logs and their session directory are private even under a permissive umask",
+	TASK_ROOT.startsWith(`${TEMP_ROOT}/pi-background-bash-`) && dirMode === 0o700 && logMode === 0o600,
+	JSON.stringify({ dir: TASK_ROOT, dirMode: dirMode.toString(8), logMode: logMode.toString(8) }),
+);
 check(
 	"a command still running at BACKGROUND_BASH_AUTO_BG_MS is backgrounded at that deadline, counted from spawn",
 	autoBg.id !== undefined &&
@@ -663,26 +697,32 @@ check(
 const releaseJustFinished = join(WORK_DIR, "release-just-finished");
 const justFinishedCall = await bash(`while [ ! -f ${JSON.stringify(releaseJustFinished)} ]; do sleep 0.05; done; echo ready-to-claim; exit 7`);
 const originalSetStatus = ui.setStatus;
-const clearedOnExit = new Promise((resolve) => {
+let pendingBeforeRead = false;
+const readOnExit = new Promise((resolve, reject) => {
 	ui.setStatus = (key, value) => {
 		originalSetStatus(key, value);
-		if (key === "background-tasks" && value === undefined) resolve(true);
+		if (key !== "background-tasks" || value !== undefined) return;
+		// Read in the exit callback, without depending on wall-clock scheduling.
+		pendingBeforeRead = cardsFor(justFinishedCall.id).length === 0;
+		task({ action: "result", taskId: justFinishedCall.id }).then(resolve, reject);
 	};
 });
-writeFileSync(releaseJustFinished, "");
-const sawExit = await Promise.race([clearedOnExit, sleep(2500).then(() => false)]);
-ui.setStatus = originalSetStatus;
-const pendingBeforeRead = cardsFor(justFinishedCall.id).length === 0;
-const readFinished = await task({ action: "result", taskId: justFinishedCall.id });
+let readFinished;
+try {
+	writeFileSync(releaseJustFinished, "");
+	readFinished = await Promise.race([readOnExit, sleep(2500).then(() => "")]);
+} finally {
+	ui.setStatus = originalSetStatus;
+}
 const claimedReport = cardsFor(justFinishedCall.id)[0];
 check(
 	"a non-waiting result that reads a finished job suppresses the pending wake, not the card",
-	sawExit && pendingBeforeRead && readFinished.includes("ready-to-claim") &&
+	pendingBeforeRead && readFinished.includes("ready-to-claim") &&
 		lastLine(readFinished) === "Status: failed (exit 7)" &&
 		cardsFor(justFinishedCall.id).length === 1 && claimedReport?.display === true &&
 		claimedReport?.opts?.triggerTurn === false &&
 		claimedReport?.details?.backgroundJob?.toolCallId === justFinishedCall.toolCallId,
-	JSON.stringify({ sawExit, pendingBeforeRead, readFinished, claimedReport }),
+	JSON.stringify({ pendingBeforeRead, readFinished, claimedReport }),
 );
 
 // ── 12. Foreground: Escape kills, a signal is named, a failure throws ───────
@@ -758,6 +798,19 @@ check(
 		Object.keys(taskTool.parameters.properties).join(",") === "action,taskId,wait" &&
 		taskTool.parameters.additionalProperties === false,
 	JSON.stringify({ outputGone, snippet: taskTool.promptSnippet, schema: taskTool.parameters }),
+);
+const invalidWaitErrors = [];
+for (const action of ["list", "kill"]) {
+	try {
+		await task({ action, taskId: waitedCall.id, wait: true });
+	} catch (error) {
+		invalidWaitErrors.push(String(error?.message));
+	}
+}
+check(
+	"wait is rejected on list and kill rather than silently ignored",
+	invalidWaitErrors.length === 2 && invalidWaitErrors.every((text) => /wait is only valid for result/.test(text)),
+	JSON.stringify(invalidWaitErrors),
 );
 
 // ── 14. Drain: the footer clears and no widget was mounted ────────────────
@@ -945,9 +998,7 @@ const { liveLogChecks } = await import("./test/live-log.mjs");
 await liveLogChecks(check);
 
 // ── 17. Cleanup ─────────────────────────────────────────────────────────────
-// Every log lives under TASK_ROOT, so this one rmSync is the whole cleanup: no shared
-// directory is touched, unlike the version that used to wipe /tmp/pi-bg for every session.
-rmSync(TASK_ROOT, { recursive: true, force: true });
+// TMPDIR lives under HOME, so this removes only the test's log and config tree.
 rmSync(HOME, { recursive: true, force: true });
 
 const failed = checks.filter(([, ok]) => !ok);
@@ -956,6 +1007,3 @@ if (failed.length > 0) {
 	for (const [name] of failed) console.log(`  ✗ ${name}`);
 	process.exit(1);
 }
-// The extension leaves fs watchers and a sidebar ticker alive; nothing else here owns
-// the loop, so end the run deliberately.
-process.exit(0);

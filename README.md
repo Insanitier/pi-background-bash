@@ -22,7 +22,7 @@ Every card has the same shape — description (command, task ID), a bounded tail
 "python train.py" (3m10s, bg-48c840e0)
 Epoch 1/6  loss=2.31
 Epoch 2/6  loss=1.98
-Log: /tmp/pi-background-bash/<session>/bg-48c840e0.log
+Log: /tmp/pi-background-bash-<suffix>/bg-48c840e0.log
 Status: completed
 ```
 
@@ -32,7 +32,7 @@ Foreground `bash` calls return a head-and-tail excerpt of up to 4 KB. After 2 se
 
 Use `result` with `wait: true` only when the next step depends on the final result. Otherwise, continue independent work or end the turn and let the completion notice arrive. Reading the final result suppresses a pending wake; a running snapshot or a cancelled wait does not.
 
-In `/bg`, **Kill** requests a stop without asking for a reason. **Force kill** is offered only after a stop times out. **Show Output** opens a read-only log view that follows new output. Use ↑/↓ or Page Up/Page Down to scroll, End to follow again, and Esc or `q` to close. The viewer reads a bounded tail; the full session log stays at the displayed path. Completed and stopped records remain in `/bg` until removed. Exiting Pi stops running jobs and keeps their logs, but does not restore running jobs in a later session. Keep the command in the submitted shell's foreground; manually detaching with `&`, `nohup` or `setsid` is outside this workflow.
+In `/bg`, **Kill** requests a stop without asking for a reason. **Force kill** is offered only after a stop times out. **Show Output** opens a read-only log view that follows new output. Use ↑/↓ or Page Up/Page Down to scroll, End to follow again, and Esc or `q` to close. The viewer reads a bounded tail; the full log stays at the displayed path, in a private temporary directory for the session. Completed and stopped records remain in `/bg` until removed. Exiting Pi stops running jobs and keeps their logs, but does not restore running jobs in a later session. Keep the command in the submitted shell's foreground; manually detaching with `&`, `nohup` or `setsid` is outside this workflow.
 
 With **Pi Tidy 0.14+**, background jobs appear under the Bash call that handed them over. Completion is delivered through `steer` when the model needs to be notified. If `result` delivers the final outcome before the wake is sent, or the job was deliberately stopped, a quiet completion record updates Tidy without waking the agent. If a wait is active when the task is stopped, it returns the stopped outcome when the process group exits. Pi Tidy and `pi-processes` are not required.
 

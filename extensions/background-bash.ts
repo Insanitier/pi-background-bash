@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { openSync, closeSync, fstatSync, readSync, unlinkSync, mkdirSync } from "node:fs";
+import { closeSync, fstatSync, mkdtempSync, openSync, readSync, rmdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
   keyHint,
@@ -15,7 +15,6 @@ import { Type } from "typebox";
 import { showLiveLog } from "../lib/live-log.ts";
 
 // ── Constants ──────────────────────────────────────────────────────────────
-const ROOT_DIR = join(tmpdir(), "pi-background-bash");
 // Every excerpt is the head and the tail of the log, split evenly, so a table's header
 // survives next to the error at the end. Failure cards carry evidence — a traceback or an
 // error block — so they get a larger budget than the other cards, which are pointers to a
@@ -25,8 +24,10 @@ const MAX_OUTPUT_BYTES = 8 * 1024;
 const MAX_OUTPUT_LINES = 100;
 const CARD_EXCERPT_CHARS = 1024;
 const CARD_EXCERPT_LINES = 20;
-// Overridable so the verify script can exercise the auto-background path.
-const AUTO_BG_TIMEOUT_MS = Number(process.env.BACKGROUND_BASH_AUTO_BG_MS ?? 180_000);
+// Overridable for tests; out-of-range delays otherwise become 1 ms in Node.
+const configuredDeadline = Number(process.env.BACKGROUND_BASH_AUTO_BG_MS);
+const AUTO_BG_TIMEOUT_MS = Number.isInteger(configuredDeadline) && configuredDeadline >= 1 && configuredDeadline <= 2_147_483_647
+  ? configuredDeadline : 180_000;
 const AUTO_BG_LABEL = `${Math.max(1, Math.round(AUTO_BG_TIMEOUT_MS / 1000))}s`;
 const QUICK_COMPLETION_MS = 2_000;
 const STOP_TIMEOUT_MS = 3_000;
@@ -61,20 +62,13 @@ type Task = {
   completionTimer?: NodeJS.Timeout;
 };
 
-/** One directory per session, holding one log file per task. Keyed by session so two Pi
- *  sessions never share a path. Nothing is restored from it: a task's process is killed on
- *  shutdown, so after a reload its log file is all that is left. */
-const logDir = (sessionId: string): string =>
-  join(ROOT_DIR, Buffer.from(sessionId).toString("base64url"));
-
 // ── Direct spawn helper ────────────────────────────────────────────────────
 function spawnWithFileOutput(command: string, cwd: string, logPath: string): {
   proc: ChildProcess;
   pid: number;
   exit: Promise<ExitOutcome>;
 } {
-  mkdirSync(dirname(logPath), { recursive: true });
-  const fd = openSync(logPath, "w");
+  const fd = openSync(logPath, "wx", 0o600);
   // The single spawn path, whether the command finishes up front or moves to the background.
   let proc: ChildProcess;
   try {
@@ -410,6 +404,16 @@ export default function (pi: ExtensionAPI) {
   );
 
   const tasks = new Map<string, Task>();
+  const logDirs = new Map<string, string>();
+  const logDir = (sessionId: string): string => {
+    let dir = logDirs.get(sessionId);
+    if (dir === undefined) {
+      // Create a private directory atomically instead of trusting a predictable path in /tmp.
+      dir = mkdtempSync(join(tmpdir(), "pi-background-bash-"));
+      logDirs.set(sessionId, dir);
+    }
+    return dir;
+  };
   let shuttingDown = false;
   let sessionStale = false;
   let lastStatus: string | undefined;
@@ -519,14 +523,14 @@ export default function (pi: ExtensionAPI) {
     command: string,
     ui: ExtensionUIContext,
     cwd: string,
-    logDirPath: string,
+    sessionId: string,
     signal: AbortSignal | undefined,
     onUpdate?: (update: { content: { type: "text"; text: string }[]; details: undefined }) => void,
   ) => {
     if (signal?.aborted) throw new Error("Command aborted.");
 
     const id = `bg-${randomBytes(4).toString("hex")}`;
-    const logPath = join(logDirPath, `${id}.log`);
+    const logPath = join(logDir(sessionId), `${id}.log`);
 
     const { proc, pid, exit } = spawnWithFileOutput(command, cwd, logPath);
 
@@ -616,7 +620,7 @@ export default function (pi: ExtensionAPI) {
     promptSnippet: `Run shell commands (long-running ones auto-background after ${AUTO_BG_LABEL})`,
     parameters: bashParamSchema,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
-      return runForeground(toolCallId, params.command, ctx.ui, ctx.cwd, logDir(ctx.sessionManager.getSessionId()), signal, onUpdate);
+      return runForeground(toolCallId, params.command, ctx.ui, ctx.cwd, ctx.sessionManager.getSessionId(), signal, onUpdate);
     },
   });
 
@@ -627,6 +631,9 @@ export default function (pi: ExtensionAPI) {
     description: "Manage background Bash tasks. Result returns the current snapshot or the final outcome.",
     parameters: taskSchema,
     async execute(_toolCallId, params, signal) {
+      if (params.wait !== undefined && params.action !== "result") {
+        throw new Error("wait is only valid for result.");
+      }
       if (params.action === "list") {
         const lines: string[] = [];
         for (const task of tasks.values()) {
@@ -781,6 +788,10 @@ export default function (pi: ExtensionAPI) {
     sessionStale = true;
     for (const task of live) if (task.stopWatcher) clearInterval(task.stopWatcher);
     tasks.clear();
+    for (const dir of logDirs.values()) {
+      try { rmdirSync(dir); } catch { /* preserve directories with retained logs */ }
+    }
+    logDirs.clear();
   });
 }
 

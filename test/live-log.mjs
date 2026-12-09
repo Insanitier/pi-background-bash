@@ -247,8 +247,9 @@ export async function liveLogChecks(check) {
 			pollMs: 0,
 			viewportHeight: 6,
 		});
-		const bigLines = bigView.render(100);
-		const bigBody = nonBlank(bodyFor(bigView, 100, 6));
+		const wideEnoughForPath = visibleWidth(bigPath) + 64;
+		const bigLines = bigView.render(wideEnoughForPath);
+		const bigBody = nonBlank(bodyFor(bigView, wideEnoughForPath, 6));
 		check(
 			"the viewer shows the end of a large log, names the window and the full path",
 			bigBody.at(-1)?.includes("LATE-MARKER") &&
@@ -257,6 +258,11 @@ export async function liveLogChecks(check) {
 				bigLines.join("\n").includes("last 128 KiB of") &&
 				bigLines.join("\n").includes("following"),
 			JSON.stringify({ body: bigBody, status: bigLines[1] }),
+		);
+		check(
+			"a clipped log path does not hide the viewer state",
+			bigView.render(32)[1]?.includes("following") && !bigView.render(32)[1]?.includes(bigPath),
+			bigView.render(32)[1],
 		);
 		bigView.dispose();
 
