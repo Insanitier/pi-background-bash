@@ -8,14 +8,14 @@ Pi extension replacing `bash` with native foreground Bash plus detached backgrou
 pi install git:github.com/Insanitier/pi-background-bash
 ```
 
-Run commands with `bash` normally. They start in the foreground from the agent's perspective. If a command is still running after 120 seconds, the tool returns a task ID and the **same process and log** continue in the background. There is no separate background-start option.
+Run commands with `bash` normally. They start in the foreground from the agent's perspective. If a command is still running after 180 seconds (3 minutes), the tool returns a task ID and the **same process and log** continue in the background. There is no separate background-start option.
 
 `background_task` supports `list`, `kill`, and `wait` for existing tasks. Completion is reported automatically, so there is no need to poll. `wait <id> [seconds]` blocks for a bounded while (default 30s, max 60s, `0` looks now) and returns the outcome or a snapshot without stopping the task. `kill` waits for the process group to stop. If it times out, the task stays visible; retry with `force: true` only if needed.
 
 Every card has the same shape — description (command, task ID), a bounded tail of the output, the log path, then the outcome on the last line:
 
 ```
-"uv run train.py" (2m10s, bg-48c840e0)
+"uv run train.py" (3m10s, bg-48c840e0)
 Epoch 1/6  loss=2.31
 Epoch 2/6  loss=1.98
 Log: /tmp/pi-background-bash/<session>/bg-48c840e0.log
@@ -42,4 +42,4 @@ Python tooling is routed through [uv](https://docs.astral.sh/uv/), absorbing the
 - Blocking pip is the policy rather than a routing choice, so it stays blocked even without uv.
 - Nothing else is touched: the shim directory is only prepended to `PATH` inside the spawned shell.
 
-`npm test` runs the regression net (`verify.mjs`): module load, the background guidance, the card shape and ordering, sanitized tails, the completion rules above, deliberate stops, and the widget clearing.
+`npm test` runs the regression net (`verify.mjs`): module load, the background guidance, the card shape and ordering, sanitized tails, the completion rules above, deliberate stops, and the footer status clearing without a widget.

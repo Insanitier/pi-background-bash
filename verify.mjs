@@ -44,7 +44,7 @@
  *      a failure, head-and-tail with the middle named, terminal escapes stripped
  *  15. a foreground command: abort (Escape) kills its whole group, a death by signal is
  *      reported as such with the output it managed to print, a non-zero exit throws
- *  16. the widget and the status line clear once nothing is running
+ *  16. no widget is shown; the footer status clears once nothing is running
  *  17. shutdown awaits the process group, kills every live task and reports without waking
  *  18. the completion notice renders as a card (Status title, command row, collapsed body
  *      behind the real expand hint, log footer), the frame follows the outcome, and an
@@ -245,6 +245,10 @@ check(
 	(bashTool.promptGuidelines ?? []).length === 0 &&
 		!/run_in_background/.test(JSON.stringify(bashTool.parameters)),
 	JSON.stringify(bashTool.promptGuidelines),
+);
+check(
+	"bash advertises the configured handover delay",
+	[bashTool.description, bashTool.promptSnippet].every((text) => text?.includes(`after ${AUTO_BG_LABEL}`)),
 );
 
 // ── 4c. Python tooling routed through uv: unconditional, no setting ─────────
@@ -818,14 +822,14 @@ check(
 	JSON.stringify({ outputGone, guidelines: taskTool.promptGuidelines, force: taskTool.parameters.properties.force }),
 );
 
-// ── 14. Drain: kill whatever is still running, then the widget must clear ──
+// ── 14. Drain: the footer clears and no widget was mounted ────────────────
 const leftovers = (await task({ action: "list" })).match(/bg-[0-9a-f]{8}/g) ?? [];
 for (const id of leftovers) await task({ action: "kill", taskId: id }).catch(() => {});
 const cleared = await until(() => lastStatus() === undefined, 8_000);
 check(
-	"the widget and status line clear when nothing is running",
-	cleared,
-	JSON.stringify(calls.status.slice(-4)),
+	"the footer clears when nothing is running and no widget is shown",
+	cleared && calls.status.some(([, value]) => value?.includes("running")) && calls.widgets.length === 0,
+	JSON.stringify({ status: calls.status.slice(-4), widgets: calls.widgets.slice(-4) }),
 );
 
 // ── 14b. One report per job, naming the exact tool call that started it ────

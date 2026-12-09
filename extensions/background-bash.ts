@@ -32,7 +32,8 @@ const CARD_EXCERPT_LINES = 20;
 const WAIT_DEFAULT_SECONDS = 30;
 const WAIT_MAX_SECONDS = 60;
 // Overridable so the verify script can exercise the auto-background path.
-const AUTO_BG_TIMEOUT_MS = Number(process.env.BACKGROUND_BASH_AUTO_BG_MS ?? 120_000);
+const AUTO_BG_TIMEOUT_MS = Number(process.env.BACKGROUND_BASH_AUTO_BG_MS ?? 180_000);
+const AUTO_BG_LABEL = `${Math.max(1, Math.round(AUTO_BG_TIMEOUT_MS / 1000))}s`;
 const QUICK_COMPLETION_MS = 2_000;
 const STOP_TIMEOUT_MS = 3_000;
 const FORCE_STOP_TIMEOUT_MS = 750;
@@ -41,7 +42,6 @@ const FORCE_STOP_TIMEOUT_MS = 750;
 // knee of the coverage curve: 91% of real command output fits whole, against 60% at 1 KB.
 const FOREGROUND_EXCERPT_BYTES = 4_096;
 const FOREGROUND_EXCERPT_LINES = 80;
-const PREVIEW_CHARS = 40;
 // Python tooling is routed through uv, the way mitsuhiko/agent-stuff's uv extension does
 // it: a PATH shim for anything the model types, plus a spawn-time check for explicit paths
 // (`.venv/bin/python -m pip`) that a PATH shim cannot see. Unconditional, as upstream: no
@@ -424,75 +424,11 @@ function runningHints(id: string): string {
 /** A task that just moved to the background: what it is, what it printed so far, how to leave it. */
 function backgroundCard(task: Task, logPath: string): string {
   const tail = excerptLines(logPath, CARD_EXCERPT_LINES, CARD_EXCERPT_CHARS);
-  const seconds = Math.max(1, Math.round(AUTO_BG_TIMEOUT_MS / 1000));
   return [
-    `⟳ "${shortCommand(task.command)}" (${task.id}) — auto-backgrounded after ${seconds}s; still running; full log: ${logPath}`,
+    `⟳ "${shortCommand(task.command)}" (${task.id}) — auto-backgrounded after ${AUTO_BG_LABEL}; still running; full log: ${logPath}`,
     ...(tail ? [tail] : []),
     runningHints(task.id),
   ].join("\n");
-}
-
-// ── Status bar ──────────────────────────────────────────────────────────────
-let sidebarLastKey: string | undefined;
-let sidebarTicker: NodeJS.Timeout | undefined;
-
-function renderSidebar(tasks: Map<string, Task>, ui: ExtensionUIContext): void {
-  const running: Task[] = [];
-  let doneCount = 0;
-  let failCount = 0;
-  for (const task of tasks.values()) {
-    if (task.done) {
-      if (task.status === "failed") failCount++;
-      else if (task.status === "done") doneCount++;
-    } else {
-      running.push(task);
-    }
-  }
-
-  // Finished tasks only feed the counts: once nothing runs, the widget and status line
-  // go away instead of lingering for the rest of the session.
-  if (running.length === 0) {
-    if (sidebarTicker) {
-      clearInterval(sidebarTicker);
-      sidebarTicker = undefined;
-    }
-    if (sidebarLastKey !== undefined) {
-      sidebarLastKey = undefined;
-      ui.setWidget("background-tasks", undefined);
-      ui.setStatus("background-tasks", undefined);
-    }
-    return;
-  }
-
-  const pills: string[] = [];
-  for (const t of running) {
-    const dur = formatDuration(Date.now() - t.startedAt);
-    pills.push(`▶ ${t.id.slice(-6)}: ${t.command.slice(0, PREVIEW_CHARS)} (${dur})`);
-  }
-
-  const parts: string[] = [];
-  if (running.length > 0) parts.push(`${running.length} running`);
-  if (doneCount > 0) parts.push(`${doneCount} done`);
-  if (failCount > 0) parts.push(`${failCount} failed`);
-  const statusText = `▶ ${parts.join(", ")}`;
-  const key = `${pills.join("\n")}|${statusText}`;
-  if (key !== sidebarLastKey) {
-    sidebarLastKey = key;
-    ui.setWidget("background-tasks", pills);
-    ui.setStatus("background-tasks", statusText);
-  }
-
-  if (!sidebarTicker) {
-    sidebarTicker = setInterval(() => renderSidebar(tasks, ui), 1000);
-    sidebarTicker.unref();
-  }
-}
-
-function stopSidebarTicker(): void {
-  if (sidebarTicker) {
-    clearInterval(sidebarTicker);
-    sidebarTicker = undefined;
-  }
 }
 
 // ── The card the user sees ───────────────────────────────────────────────────
@@ -600,6 +536,26 @@ export default function (pi: ExtensionAPI) {
   const tasks = new Map<string, Task>();
   let shuttingDown = false;
   let sessionStale = false;
+  let lastStatus: string | undefined;
+
+  const updateStatus = (ui: ExtensionUIContext): void => {
+    let running = 0;
+    let done = 0;
+    let failed = 0;
+    for (const task of tasks.values()) {
+      if (!task.done) running++;
+      else if (task.status === "done") done++;
+      else if (task.status === "failed") failed++;
+    }
+    const parts = [`${running} running`];
+    if (done) parts.push(`${done} done`);
+    if (failed) parts.push(`${failed} failed`);
+    const status = running ? `▶ ${parts.join(", ")}` : undefined;
+    if (status !== lastStatus) {
+      lastStatus = status;
+      ui.setStatus("background-tasks", status);
+    }
+  };
 
   const finalStatus = (task: Task): string => {
     if (task.status === "done") return "completed";
@@ -658,7 +614,7 @@ export default function (pi: ExtensionAPI) {
       details,
       display: true,
     }, wake ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
-    if (!shuttingDown) renderSidebar(tasks, ui);
+    if (!shuttingDown) updateStatus(ui);
   };
 
   const stopTask = async (task: Task, request: StopRequest, signal?: AbortSignal): Promise<boolean> => {
@@ -693,7 +649,7 @@ export default function (pi: ExtensionAPI) {
 
     const task: Task = { id, toolCallId, command, pid, startedAt: Date.now(), logPath, waiters: new Map() };
     tasks.set(id, task);
-    renderSidebar(tasks, ui);
+    updateStatus(ui);
 
     // Escape during a foreground command still kills it, rather than backgrounding it.
     let stopListening = (): void => { /* no signal, nothing to remove */ };
@@ -735,7 +691,7 @@ export default function (pi: ExtensionAPI) {
 
     if (result.source !== "timeout") {
       tasks.delete(id);
-      if (!shuttingDown) renderSidebar(tasks, ui);
+      if (!shuttingDown) updateStatus(ui);
       const output = excerptLines(logPath, FOREGROUND_EXCERPT_LINES, FOREGROUND_EXCERPT_BYTES);
       if (result.source === "abort") throw new Error(abortMessage(output, logPath));
       try { unlinkSync(logPath); } catch { /* best-effort */ }
@@ -776,8 +732,8 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "bash",
     label: "bash",
-    description: "Run a bash command. Long-running foreground commands auto-background after 120s and keep running.",
-    promptSnippet: "Run shell commands (long-running ones auto-background after 120s)",
+    description: `Run a bash command. Long-running foreground commands auto-background after ${AUTO_BG_LABEL} and keep running.`,
+    promptSnippet: `Run shell commands (long-running ones auto-background after ${AUTO_BG_LABEL})`,
     parameters: bashParamSchema,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       await ensureShims();
@@ -794,9 +750,7 @@ export default function (pi: ExtensionAPI) {
     description: "List, kill, or wait for existing background tasks. Wait returns the outcome or a snapshot without stopping the task. Kill confirms that the task stopped or reports a timeout and keeps its log.",
     promptSnippet: "Manage background tasks: list, kill, wait",
     parameters: taskSchema,
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      const ui = ctx.ui;
-
+    async execute(_toolCallId, params, signal) {
       if (params.action === "list") {
         const lines: string[] = [];
         for (const task of tasks.values()) {
@@ -804,7 +758,6 @@ export default function (pi: ExtensionAPI) {
           const seconds = Math.floor((Date.now() - task.startedAt) / 1000);
           lines.push(`${task.id} ${seconds}s`);
         }
-        renderSidebar(tasks, ui);
         return {
           content: [{ type: "text" as const, text: lines.length ? lines.join("\n") : "No running background tasks." }],
           details: { tasks: lines.length },
@@ -925,7 +878,7 @@ export default function (pi: ExtensionAPI) {
         if (action === "Remove") {
           try { unlinkSync(task.logPath); } catch { /* ok */ }
           tasks.delete(task.id);
-          renderSidebar(tasks, ui);
+          updateStatus(ui);
           ui.notify(`Removed ${label}`, "info");
           continue;
         }
@@ -937,7 +890,6 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    stopSidebarTicker();
     // No live task is restored. Do not signal finished groups (their IDs may
     // have been reused); keep all retained logs for later inspection.
     const live = [...tasks.values()].filter((task) => !task.done);
@@ -951,14 +903,6 @@ export default function (pi: ExtensionAPI) {
     sessionStale = true;
     for (const task of live) if (task.stopWatcher) clearInterval(task.stopWatcher);
     tasks.clear();
-  });
-
-  pi.on("agent_start", async (_event, ctx) => {
-    renderSidebar(tasks, ctx.ui);
-  });
-
-  pi.on("agent_end", async (_event, ctx) => {
-    renderSidebar(tasks, ctx.ui);
   });
 }
 
