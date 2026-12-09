@@ -23,16 +23,16 @@
  *   7. a foreground command is not a background task until it moves: `list` does not
  *      mention it, and once it does move, the wait that sees the outcome leaves the
  *      report quiet (no second wake)
- *   8. `background_task kill` waits for the whole process group, answers in one line
+ *   8. `bg kill` waits for the whole process group, answers in one line
  *      (`Background task ID: stopped. Log: …`) and keeps the log, so the path on the card
  *      stays valid
  *   9. a stop the process group ignores times out — while the shell is already dead and
- *      its TERM-ignoring child is not — and says to retry with force: true; force stops it
+ *      its TERM-ignoring child is not — and only the /bg menu can escalate
  *  10. one report per job, always: the report carries the job id and the exact toolCallId
- *      that spawned it, and a deliberate tool stop does not wake the agent
+ *      that spawned it, and a deliberate stop does not wake the agent
  *  11. a wait that timed out, or was aborted, leaves the wake to the completion report
- *  12. /bg's Kill sends the typed reason as a drawn steer; its Show Output is the shared
- *      live-log viewer
+ *  12. /bg stops directly without asking for input, releases an active wait, and opens
+ *      the shared live-log viewer with Show Output
  *  13. the wait paths the model can hit: a snapshot (wait 0), a bounded wait, a wait on a
  *      finished task, a bounded wait that does not swallow the card
  *  14. cards: description (command, id) -> tail -> log -> outcome LAST, evidence-sized for
@@ -126,7 +126,6 @@ const tools = new Map();
 const messageRenderers = new Map();
 const commands = new Map();
 const calls = { messages: [], status: [], widgets: [] };
-const KILL_REASON = "理由能不能送到";
 let pickedKill = false;
 const selectCalls = [];
 const ui = {
@@ -136,14 +135,14 @@ const ui = {
 	select: async (title, items) => {
 		selectCalls.push({ title, items });
 		if (pickedKill) return undefined;
-		const kill = items.find((item) => item === "Kill");
+		const kill = items.find((item) => item === "Kill" || item === "Force kill");
 		if (kill !== undefined) {
 			pickedKill = true;
 			return kill;
 		}
 		return items[0];
 	},
-	input: async () => KILL_REASON,
+	input: async () => { throw new Error("/bg should not ask for text when stopping a task"); },
 	editor: async () => {},
 };
 const handlers = new Map();
@@ -191,7 +190,7 @@ const bash = async (command, signal, onUpdate) => {
 };
 const task = async (params, signal) => {
 	const result = await tools
-		.get("background_task")
+		.get("bg")
 		.execute(`verify-task-${++toolCalls}`, params, signal, undefined, ctx);
 	return String(result.content[0].text);
 };
@@ -205,12 +204,12 @@ try {
 	const module = await import(pathToFileURL(EXTENSION).href);
 	module.default(pi);
 	check(
-		"the module loads and registers bash + background_task",
-		tools.has("bash") && tools.has("background_task"),
+		"the module loads and registers bash + bg",
+		tools.size === 2 && tools.has("bash") && tools.has("bg"),
 		[...tools.keys()].join(", "),
 	);
 } catch (error) {
-	check("the module loads and registers bash + background_task", false, error.stack);
+	check("the module loads and registers bash + bg", false, error.stack);
 	const hint = /live-log/.test(String(error?.stack))
 		? "\n     (/bg's viewer is imported from lib/live-log.ts; the extension cannot load without it)"
 		: "";
@@ -305,10 +304,10 @@ check(
 			`⟳ "${shortOf(autoCommand)}" (${autoBg.id}) — auto-backgrounded after ${AUTO_BG_LABEL}; still running; full log: ${TASK_ROOT}/${autoBg.id}.log` &&
 		autoLines[1] === "warming up" &&
 		autoLines[2] ===
-			`Depends on this result? → background_task wait ${autoBg.id} [seconds] — status, tail, log path; the task keeps running` &&
+			`Need the result before continuing? → bg wait ${autoBg.id} [seconds]` &&
 		autoLines[3] === "Otherwise, continue independent work or end the turn; completion is reported automatically." &&
-		autoLines[4] === `Need a progress check? → background_task wait ${autoBg.id} 0, or read the log path above` &&
-		autoLines[5] === `Decided it is wrong or unwanted? → background_task kill ${autoBg.id}`,
+		autoLines[4] === `Need a snapshot? → bg wait ${autoBg.id} 0` &&
+		autoLines[5] === `Need to stop the task? → bg kill ${autoBg.id}`,
 	JSON.stringify({ lines: autoLines }),
 );
 const autoJob = jobOf(autoBg.result);
@@ -445,7 +444,7 @@ check(
 	JSON.stringify({ id: movedCall.id, reports: cardsFor(movedCall.id).length, job: cardsFor(movedCall.id)[0]?.details?.backgroundJob }),
 );
 
-// ── 8. A stop the group ignores: timeout with the force hint, then force ────
+// ── 8. A stop the group ignores: timeout, then manual escalation in /bg ─────
 // The shell dies on SIGTERM, its child does not (SIG_IGN survives exec), so the group
 // outlives the shell. A kill that answered "stopped" here would be lying: the tool must
 // wait for the group, give up at its timeout with the retry hint, and force must finish it.
@@ -461,26 +460,27 @@ const stubbornStillListed = await task({ action: "list" });
 check(
 	"a stop the group ignores waits for the group, then times out with the force hint",
 	stubbornTimedOut ===
-		`Background task ${stubbornCall.id}: stop timed out; the task remains tracked; retry with force: true if needed. Log: ${TASK_ROOT}/${stubbornCall.id}.log` &&
+		`Background task ${stubbornCall.id}: stop timed out; the task remains tracked; force stop is available in /bg. Log: ${TASK_ROOT}/${stubbornCall.id}.log` &&
 		// The shell is gone, its TERM-ignoring child is not: only the group explains the timeout.
 		!isAlivePid(stubbornShellPid) &&
 		isAlivePid(stubbornChildPid) &&
 		listed(stubbornStillListed, stubbornCall.id),
 	JSON.stringify({ text: stubbornTimedOut, shell: isAlivePid(stubbornShellPid), child: isAlivePid(stubbornChildPid), list: stubbornStillListed }),
 );
-const stubbornForced = await task({ action: "kill", taskId: stubbornCall.id, force: true });
+await commands.get("bg").handler(undefined, ctx);
 await until(() => cardsFor(stubbornCall.id).length === 1);
 const stubbornReport = cardsFor(stubbornCall.id)[0];
+const forceMenu = selectCalls.find(({ title }) => title.includes(stubbornCall.id.slice(-8)));
 check(
-	"force: true stops it, and the one report for it does not wake the agent",
-	stubbornForced === `Background task ${stubbornCall.id}: stopped. Log: ${TASK_ROOT}/${stubbornCall.id}.log` &&
+	"/bg offers Force kill after a normal stop times out and records the result quietly",
+	forceMenu?.items.includes("Force kill") && !forceMenu.items.includes("Kill") &&
 		!isAlivePid(stubbornChildPid) &&
 		!groupAlive(stubbornShellPid) &&
 		cardsFor(stubbornCall.id).length === 1 &&
 		stubbornReport?.display === true &&
 		stubbornReport?.opts?.triggerTurn === false &&
 		stubbornReport?.details?.backgroundJob?.status === "killed",
-	JSON.stringify({ text: stubbornForced, child: isAlivePid(stubbornChildPid), report: stubbornReport?.details?.backgroundJob }),
+	JSON.stringify({ forceMenu, child: isAlivePid(stubbornChildPid), report: stubbornReport?.details?.backgroundJob }),
 );
 check(
 	"killing a task that already finished reports that instead of signalling a reused pid",
@@ -489,9 +489,10 @@ check(
 	await task({ action: "kill", taskId: waitedCall.id }),
 );
 
-// ── 9. /bg: the menu, the typed reason as a drawn steer, the shared viewer ──
+// ── 9. /bg: stop without asking for input, and release an active wait ───────
 const victimCall = await bash("echo about-to-be-killed; exec sleep 30");
-await sleep(200);
+pickedKill = false;
+const victimMenuStart = selectCalls.length;
 await commands.get("bg").handler(undefined, ctx);
 await until(() => cardsFor(victimCall.id).length === 1);
 const killReport = cardsFor(victimCall.id)[0];
@@ -499,25 +500,26 @@ const killLines = String(killReport?.content ?? "").split("\n");
 // The line just above `Log: ` is the tail; the outcome is always the last line.
 const killLogIndex = killLines.findIndex((line) => line.startsWith("Log: "));
 check(
-	"a user kill from /bg delivers the typed reason with steer",
+	"a user kill from /bg stops directly and records the outcome without waking the agent",
 	killReport !== undefined &&
 		killLines[0].includes(victimCall.id) &&
-		killLines.at(-1) === `Status: killed by user: ${KILL_REASON}` &&
+		killLines.at(-1) === "Status: killed" &&
 		killLogIndex > 0 &&
 		killLines[killLogIndex - 1] === "about-to-be-killed" &&
-		killReport.details?.reason === KILL_REASON &&
 		killReport.display === true &&
-		killReport.opts?.deliverAs === "steer" &&
-		killReport.opts?.triggerTurn === true &&
+		killReport.opts?.deliverAs === undefined &&
+		killReport.opts?.triggerTurn === false &&
 		killReport.details?.backgroundJob?.toolCallId === victimCall.toolCallId,
 	JSON.stringify({ id: victimCall.id, lines: killLines, opts: killReport?.opts }),
 );
-const menuItems = selectCalls[0]?.items ?? [];
+const menuItems = selectCalls[victimMenuStart]?.items ?? [];
+const actions = selectCalls[victimMenuStart + 1]?.items ?? [];
 check(
-	"the /bg menu shows each task with its id tail and its live status",
+	"/bg shows task ids and states, and offers only normal Kill for an untouched task",
 	menuItems.some((item) => item.includes(victimCall.id.slice(-8)) && /· running \(\d+s\)/.test(item)) &&
-		menuItems.some((item) => item.includes(stubbornCall.id.slice(-8)) && /· killed$/.test(item)),
-	JSON.stringify(menuItems),
+		menuItems.some((item) => item.includes(stubbornCall.id.slice(-8)) && /· killed$/.test(item)) &&
+		actions.includes("Kill") && !actions.includes("Force kill"),
+	JSON.stringify({ menuItems, actions }),
 );
 const waitingVictim = await bash("exec sleep 30");
 const waitingOnVictim = task({ action: "wait", taskId: waitingVictim.id, seconds: 5 });
@@ -526,36 +528,10 @@ await commands.get("bg").handler(undefined, ctx);
 const stoppedWait = await waitingOnVictim;
 const stoppedWaitReports = cardsFor(waitingVictim.id);
 check(
-	"a user kill puts the reason in the active wait result without a second wake",
-	lastLine(stoppedWait) === `Status: killed by user: ${KILL_REASON}` &&
+	"a user kill completes the active wait with a killed status and no second wake",
+	lastLine(stoppedWait) === "Status: killed" &&
 		stoppedWaitReports.length === 1 && stoppedWaitReports[0]?.opts?.triggerTurn === false,
 	JSON.stringify({ stoppedWait, reports: stoppedWaitReports }),
-);
-
-// Hold the reason prompt open and let the task exit naturally before submission.
-const allowExit = join(WORK_DIR, "allow-exit");
-const finishingCall = await bash(`while [ ! -f ${JSON.stringify(allowExit)} ]; do sleep 0.05; done`);
-const originalInput = ui.input;
-let submitReason;
-ui.input = () => new Promise((resolve) => { submitReason = resolve; });
-pickedKill = false;
-const bgWithOpenPrompt = commands.get("bg").handler(undefined, ctx);
-const promptOpened = await until(() => submitReason !== undefined);
-writeFileSync(allowExit, "");
-const finishedBeforeSubmit = await until(() => cardsFor(finishingCall.id).length === 1);
-const lateReason = "No longer need this result";
-submitReason?.(lateReason);
-await bgWithOpenPrompt;
-ui.input = originalInput;
-const lateNote = calls.messages.find((m) => m.customType === "background-bash-stop-note" && m.content.includes(finishingCall.id));
-check(
-	"a reason submitted after natural completion is steered without a second completion report",
-	promptOpened && finishedBeforeSubmit && cardsFor(finishingCall.id).length === 1 &&
-		cardsFor(finishingCall.id)[0]?.details?.status === "completed" &&
-		lateNote?.content.includes("already finished") && lateNote.content.includes(lateReason) &&
-		lateNote.display === true && lateNote.opts?.deliverAs === "steer" && lateNote.opts?.triggerTurn === true &&
-		lateNote.details?.backgroundJob === undefined,
-	JSON.stringify({ report: cardsFor(finishingCall.id), lateNote }),
 );
 
 // The output view moved out of this extension: /bg must be calling the shared viewer, so
@@ -720,14 +696,15 @@ try {
 } catch (error) {
 	outputGone = /Unsupported action/.test(String(error?.message));
 }
-const taskTool = tools.get("background_task");
+const taskTool = tools.get("bg");
 check(
-	"the output action is gone and an unknown action fails loudly",
+	"bg exposes no force field, output action, or duplicate system-prompt summary",
 	outputGone &&
 		(taskTool.promptGuidelines ?? []).length === 0 &&
-		!/read output/.test(String(taskTool.description)) &&
-		/force|stop/i.test(String(taskTool.parameters.properties.force?.description)),
-	JSON.stringify({ outputGone, guidelines: taskTool.promptGuidelines, force: taskTool.parameters.properties.force }),
+		taskTool.promptSnippet === undefined &&
+		Object.keys(taskTool.parameters.properties).join(",") === "action,taskId,seconds" &&
+		taskTool.parameters.additionalProperties === false,
+	JSON.stringify({ outputGone, snippet: taskTool.promptSnippet, schema: taskTool.parameters }),
 );
 
 // ── 14. Drain: the footer clears and no widget was mounted ────────────────

@@ -43,7 +43,6 @@ const FOREGROUND_EXCERPT_LINES = 80;
 
 // ── Types ──────────────────────────────────────────────────────────────────
 type ExitOutcome = { code: number | null; signal?: NodeJS.Signals };
-type StopRequest = { force: boolean; user: boolean; reason?: string };
 type JobStatus = "done" | "failed" | "killed";
 type Task = {
   id: string;
@@ -57,7 +56,7 @@ type Task = {
   outcome?: ExitOutcome;
   status?: JobStatus;
   endTime?: number;
-  stop?: StopRequest;
+  stop?: "requested" | "timed-out";
   stopWatcher?: NodeJS.Timeout;
   waiters: Map<() => void, boolean>; // true when this waiter delivers the result to the model
 };
@@ -273,10 +272,10 @@ function taskCard(task: Task, opts: { tail?: string; logPath?: string; status: s
  *  Deliberately not "looks stuck → kill": a quiet log is not evidence of a hung job. */
 function runningHints(id: string): string {
   return [
-    `Depends on this result? → background_task wait ${id} [seconds] — status, tail, log path; the task keeps running`,
+    `Need the result before continuing? → bg wait ${id} [seconds]`,
     "Otherwise, continue independent work or end the turn; completion is reported automatically.",
-    `Need a progress check? → background_task wait ${id} 0, or read the log path above`,
-    `Decided it is wrong or unwanted? → background_task kill ${id}`,
+    `Need a snapshot? → bg wait ${id} 0`,
+    `Need to stop the task? → bg kill ${id}`,
   ].join("\n");
 }
 
@@ -304,7 +303,6 @@ interface CompletionCardDetails {
   taskId: string;
   status?: string;
   exitCode?: number;
-  reason?: string;
   command?: string;
   durationMs?: number;
   logPath?: string;
@@ -331,7 +329,7 @@ export default function (pi: ExtensionAPI) {
       const pad = Math.max(0, options.outputPad ?? 1);
       // The frame lives here, not in pi — see the comment above. Padding comes from the
       // Box, so nothing below indents by hand and every child renders at the inner width.
-      // `killed by user` is not a failure: the kill that did it reports success, and so
+      // An intentional stop is not a failure: kill reports success, and so
       // does this card, which is why the test is the status text and not an exit code.
       const status = d?.status;
       const frameBg = !status
@@ -418,7 +416,6 @@ export default function (pi: ExtensionAPI) {
 
   const finalStatus = (task: Task): string => {
     if (task.status === "done") return "completed";
-    if (task.stop?.user) return task.stop.reason ? `killed by user: ${task.stop.reason}` : "killed by user";
     if (task.stop) return "killed";
     return task.outcome?.signal ? `killed (${task.outcome.signal})` : `failed (exit ${task.outcome?.code ?? "?"})`;
   };
@@ -453,7 +450,6 @@ export default function (pi: ExtensionAPI) {
       taskId: task.id,
       status,
       exitCode: outcome.code ?? undefined,
-      reason: task.stop?.reason,
       command: task.command,
       durationMs: shown,
       logPath,
@@ -466,7 +462,7 @@ export default function (pi: ExtensionAPI) {
     // Always renderable: idle custom messages on Pi 1.7 can reach Tidy first
     // during rendering, not through its message_start hook. Tidy then folds the
     // report under the job. Visibility and starting another model turn are separate.
-    const wake = !shuttingDown && !deliveredByWait && (!task.stop || task.stop.user);
+    const wake = !shuttingDown && !deliveredByWait && !task.stop;
     pi.sendMessage({
       customType: "background-bash-completion",
       content: taskCard(task, { tail, logPath, status, duration: shown }),
@@ -476,17 +472,19 @@ export default function (pi: ExtensionAPI) {
     if (!shuttingDown) updateStatus(ui);
   };
 
-  const stopTask = async (task: Task, request: StopRequest, signal?: AbortSignal): Promise<boolean> => {
+  const stopTask = async (task: Task, force: boolean, signal?: AbortSignal): Promise<boolean> => {
     if (task.done) return true;
     if (signal?.aborted) return false;
     try {
-      process.kill(-task.pid, request.force ? "SIGKILL" : "SIGTERM");
-      if (!task.stop?.user || request.user) task.stop = request;
+      process.kill(-task.pid, force ? "SIGKILL" : "SIGTERM");
+      task.stop ??= "requested";
     } catch (error) {
       if (errnoOf(error) !== "ESRCH") throw error;
       // No signal was delivered; let the already-exiting shell report its real outcome.
     }
-    return waitForTask(task, request.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS, signal, false);
+    const stopped = await waitForTask(task, force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS, signal, false);
+    if (!stopped && !signal?.aborted && task.stop) task.stop = "timed-out";
+    return stopped;
   };
 
   // ── Foreground execution with auto-background ────────────────────────────
@@ -582,8 +580,7 @@ export default function (pi: ExtensionAPI) {
     seconds: Type.Optional(Type.Number({
       description: "wait only: how long to block before returning a snapshot (default 30, max 60, 0 = look now)",
     })),
-    force: Type.Optional(Type.Boolean({ description: "kill only: force-stop a task that did not exit after a normal stop" })),
-  });
+  }, { additionalProperties: false });
 
   // ── Register tools ───────────────────────────────────────────────────────
 
@@ -599,12 +596,11 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  // background_task — manage work that has already moved to the background
+  // bg — manage work that has already moved to the background
   pi.registerTool({
-    name: "background_task",
-    label: "background_task",
-    description: "List, kill, or wait for existing background tasks. Wait returns the outcome or a snapshot without stopping the task. Kill confirms that the task stopped or reports a timeout and keeps its log.",
-    promptSnippet: "Manage background tasks: list, kill, wait",
+    name: "bg",
+    label: "bg",
+    description: "Manage existing background Bash tasks.",
     parameters: taskSchema,
     async execute(_toolCallId, params, signal) {
       if (params.action === "list") {
@@ -653,11 +649,10 @@ export default function (pi: ExtensionAPI) {
       if (!params.taskId) throw new Error("taskId is required for kill.");
       const task = tasks.get(params.taskId);
       if (!task?.backgrounded) throw new Error(`Unknown background task: ${params.taskId}`);
-      const force = params.force ?? false;
       const status = task.done ? "already finished"
-        : await stopTask(task, { force, user: false }, signal) ? "stopped"
+        : await stopTask(task, false, signal) ? "stopped"
           : signal?.aborted ? "stop wait cancelled; the task remains tracked"
-            : `stop timed out; the task remains tracked${force ? "" : "; retry with force: true if needed"}`;
+            : `stop timed out; the task remains tracked${task.stop === "timed-out" ? "; force stop is available in /bg" : ""}`;
       return {
         content: [{ type: "text" as const, text: `Background task ${task.id}: ${status}. Log: ${task.logPath}` }],
         details: undefined,
@@ -687,7 +682,8 @@ export default function (pi: ExtensionAPI) {
           const isTerminal = t.done;
           const icon = t.status === "failed" ? "✗" : t.status === "killed" ? "■" : isTerminal ? "✓" : "▶";
           const cmd = truncateToWidth(sanitize(t.command).replace(/\s+/g, " "), 40, "…");
-          const status = isTerminal ? finalStatus(t) : t.stop ? "stop requested" : `running (${formatDuration(Date.now() - t.startedAt)})`;
+          const status = isTerminal ? finalStatus(t) : t.stop === "timed-out" ? "stop timed out"
+            : t.stop ? "stop requested" : `running (${formatDuration(Date.now() - t.startedAt)})`;
           return `${icon} ${t.id.slice(-8)}: ${cmd} · ${status}`;
         });
 
@@ -702,7 +698,7 @@ export default function (pi: ExtensionAPI) {
         const label = task.id.slice(-8);
         const isRunning = !task.done;
 
-        const stopAction = task.stop ? "Force kill" : "Kill";
+        const stopAction = task.stop === "timed-out" ? "Force kill" : "Kill";
         const actions = isRunning
           ? ["Show Output", stopAction, "← Back"]
           : ["Show Output", "Remove", "← Back"];
@@ -719,24 +715,13 @@ export default function (pi: ExtensionAPI) {
         }
 
         if (action === "Kill" || action === "Force kill") {
-          const reason = await ui.input(`${action} task ${label}?`, "Reason (sent to agent, optional)");
-          if (reason === undefined) continue;
-          const typedReason = reason.trim();
-          const request: StopRequest = { force: action === "Force kill", user: true, reason: typedReason || task.stop?.reason };
           try {
-            if (!await stopTask(task, request)) {
-              ui.notify("Stop timed out; the task and its log are still tracked", "warning");
-            } else if (task.stop !== request) {
-              // It finished before this stop landed. Preserve a newly typed reason without
-              // issuing a second completion report or telling Tidy that the outcome changed.
+            if (task.done) {
               ui.notify(`Task ${label} had already finished`, "info");
-              if (typedReason && typedReason !== task.stop?.reason && !shuttingDown) {
-                pi.sendMessage({
-                  customType: "background-bash-stop-note",
-                  content: `The user requested stopping background task ${task.id}, but it had already finished.\nReason: ${typedReason}`,
-                  display: true,
-                }, { deliverAs: "steer", triggerTurn: true });
-              }
+            } else if (await stopTask(task, action === "Force kill")) {
+              ui.notify(`Task ${label}: ${finalStatus(task)}`, "info");
+            } else {
+              ui.notify("Stop timed out; the task and its log are still tracked", "warning");
             }
           } catch (error) {
             ui.notify(`Could not stop task: ${errnoOf(error)}`, "error");
@@ -764,7 +749,7 @@ export default function (pi: ExtensionAPI) {
     const live = [...tasks.values()].filter((task) => !task.done);
     await Promise.all(live.map(async (task) => {
       if (task.backgrounded) {
-        try { await stopTask(task, { force: true, user: false }); } catch { /* best-effort */ }
+        try { await stopTask(task, true); } catch { /* best-effort */ }
       } else {
         killTree(task.pid);
       }
